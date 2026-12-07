@@ -98,7 +98,6 @@ from tuesday.core.postprocessing.line_intensities import (
     validate_cii_model,
 )
 
-
 #: Lower mass limit of the 21cmFAST integrals with minihalos, in Msun
 #: (``M_MIN_INTEGRAL`` of ``hmf.h``, which is not exposed to Python).
 _M_MIN_INTEGRAL = 1e5
@@ -504,8 +503,7 @@ def mean_halo_properties(
         turnovers = np.asarray(turnovers, dtype=float)
         if turnovers.ndim != 2 or turnovers.shape[1] != 2:
             raise ValueError(
-                "turnovers must be of shape (n_turnovers, 2), not "
-                f"{turnovers.shape}."
+                f"turnovers must be of shape (n_turnovers, 2), not {turnovers.shape}."
             )
     rng = np.random.default_rng(seed)
     quantiles = (np.arange(n_draws) + 0.5) / n_draws
@@ -724,9 +722,7 @@ def unresolved_cell_totals(
     axes = [_TurnoverAxis(values, n_turnovers) for values in turnovers]
     # The grid points around each cell; only those are computed.
     corners = list(itertools.product(*(axis.corners() for axis in axes)))
-    codes = np.stack(
-        [ia * axes[1].size + im for (ia, _), (im, _) in corners], axis=-1
-    )
+    codes = np.stack([ia * axes[1].size + im for (ia, _), (im, _) in corners], axis=-1)
     needed, index = np.unique(codes, return_inverse=True)
     index = index.reshape(codes.shape)
     pairs = np.stack(
