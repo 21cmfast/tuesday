@@ -1,23 +1,29 @@
 """Tests of the [CII] emission of halos below the 21cmFAST sampler mass."""
 
 import functools
+import itertools
 from types import SimpleNamespace
 
 import numpy as np
 import py21cmfast as p21c
 import pytest
 from astropy import units as un
-from py21cmfast.c_21cmfast import lib
-from py21cmfast.drivers._global_initialization import c_state
 from py21cmfast.io.caching import OutputCache, RunCache
 from py21cmfast.io.h5 import read_output_struct
-from py21cmfast.wrapper.cfuncs import integrate_chmf_interval
+from py21cmfast.wrapper.cfuncs import (
+    compute_mturns,
+    convert_halo_properties,
+    get_growth_factor,
+    integrate_chmf_interval,
+)
+from scipy.stats import norm
 
 from tuesday.core.postprocessing.line_intensities import cii_flux
 from tuesday.simulators.py21cmfast.postprocessing import cii_lightcone, cii_unresolved
 from tuesday.simulators.py21cmfast.postprocessing.cii_calculation import calculate_cii
 from tuesday.simulators.py21cmfast.postprocessing.cii_lightcone import gen_coeval
 from tuesday.simulators.py21cmfast.postprocessing.cii_unresolved import (
+    cell_turnover_masses,
     grid_unresolved_halos,
     integral_stellar_ratio,
     mean_halo_properties,
@@ -39,16 +45,16 @@ pytestmark = [
 ]
 
 
-@pytest.fixture(scope="module")
-def subsampler_run(tmp_path_factory) -> SimpleNamespace:
-    """Run a tiny coeval box with halos below SAMPLER_MIN_MASS = 1e9 (~20 s).
+def _run_tiny_box(cache_dir, template: str, **changes) -> SimpleNamespace:
+    """Run a tiny coeval box with halos below SAMPLER_MIN_MASS = 1e9, down to z = 7.
 
     The spin temperature is computed (USE_TS_FLUCT), so that 21cmFAST grids the SFR
-    in its EmissivityFields and models halo metallicities.
+    in its EmissivityFields and models halo metallicities. Recombinations are off
+    unless ``changes`` sets ``RECOMB_MODEL``.
     """
-    cache_dir = tmp_path_factory.mktemp("subsampler_cache")
+    changes = {"RECOMB_MODEL": "none", **changes}
     inputs = p21c.InputParameters.from_template(
-        ["latest-discrete", "size-tiny"], random_seed=2
+        [template, "size-tiny"], random_seed=2
     ).evolve_input_structs(
         BOX_LEN=40,
         HII_DIM=10,
@@ -56,7 +62,7 @@ def subsampler_run(tmp_path_factory) -> SimpleNamespace:
         HIRES_TO_LOWRES_FACTOR=2,
         SAMPLER_MIN_MASS=1e9,
         ZPRIME_STEP_FACTOR=1.2,
-        RECOMB_MODEL="none",
+        **changes,
     )
     # End the node redshifts at REDSHIFT, so that every node is computed.
     nodes = [z for z in inputs.node_redshifts if z > REDSHIFT]
@@ -71,12 +77,44 @@ def subsampler_run(tmp_path_factory) -> SimpleNamespace:
         progressbar=False,
     )
     run = RunCache.from_inputs(inputs, OutputCache(cache_dir))
+    nodes = sorted(inputs.node_redshifts, reverse=True)
+    previous = nodes[nodes.index(REDSHIFT) - 1]
     return SimpleNamespace(
         cache_dir=cache_dir,
         inputs=inputs,
         run=run,
         initial_conditions=read_output_struct(run.InitialConditions),
+        previous_spin_temp=read_output_struct(run.TsBox[previous]),
+        previous_ionize_box=read_output_struct(run.IonizedBox[previous]),
     )
+
+
+@pytest.fixture(scope="module")
+def subsampler_run(tmp_path_factory) -> SimpleNamespace:
+    """A tiny box without minihalos or reionization feedback (~20 s)."""
+    return _run_tiny_box(tmp_path_factory.mktemp("subsampler_cache"), "latest-discrete")
+
+
+@pytest.fixture(scope="module")
+def feedback_run(tmp_path_factory) -> SimpleNamespace:
+    """A tiny box with minihalos, reionization feedback and median relations.
+
+    The turnover masses of the cells then come from the TsBox and IonizedBox of the
+    previous node redshift.
+    """
+    run = _run_tiny_box(
+        tmp_path_factory.mktemp("feedback_cache"),
+        "minihalos-discrete",
+        HALO_SCALING_RELATIONS_MEDIAN=True,
+        # 21cmFAST needs recombinations with minihalos.
+        RECOMB_MODEL=p21c.InputParameters.from_template(
+            "minihalos-discrete", random_seed=2
+        ).astro_options.RECOMB_MODEL,
+    )
+    ao = run.inputs.astro_options
+    assert ao.USE_MCGS
+    assert ao.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+    return run
 
 
 def subsampler_sfr_grid(subsampler_run: SimpleNamespace) -> tuple[np.ndarray, float]:
@@ -87,8 +125,6 @@ def subsampler_sfr_grid(subsampler_run: SimpleNamespace) -> tuple[np.ndarray, fl
     of the cached EmissivityFields.
     """
     inputs, run = subsampler_run.inputs, subsampler_run.run
-    nodes = sorted(inputs.node_redshifts, reverse=True)
-    previous = nodes[nodes.index(REDSHIFT) - 1]
     no_halos = read_output_struct(run.HaloCatalog[REDSHIFT])
     no_halos.load_all()
     no_halos.set("halo_masses", np.zeros_like(no_halos.get("halo_masses")))
@@ -98,8 +134,8 @@ def subsampler_sfr_grid(subsampler_run: SimpleNamespace) -> tuple[np.ndarray, fl
         initial_conditions=subsampler_run.initial_conditions,
         perturbed_field=read_output_struct(run.PerturbedField[REDSHIFT]),
         halo_catalog=no_halos,
-        previous_spin_temp=read_output_struct(run.TsBox[previous]),
-        previous_ionize_box=read_output_struct(run.IonizedBox[previous]),
+        previous_spin_temp=subsampler_run.previous_spin_temp,
+        previous_ionize_box=subsampler_run.previous_ionize_box,
         write=False,
         regenerate=True,
     )
@@ -159,8 +195,7 @@ def test_gen_coeval_include_unresolved(subsampler_run):
         REDSHIFT,
         models=["deLooze14"],
         inputs=subsampler_run.inputs,
-        # The child generator that gen_coeval spawns from its seed.
-        seed=np.random.default_rng(4).spawn(1)[0],
+        # gen_coeval uses the fixed default seed for these averages.
     )["deLooze14"]
 
     assert unresolved.sum() > 0
@@ -203,10 +238,10 @@ def test_gen_coeval_list_passes_include_unresolved(monkeypatch):
 
 
 def test_include_unresolved_keeps_sampled_scatter(subsampler_run, monkeypatch):
-    # The averages over the unresolved halos use child generators of the generator
-    # shared by all node redshifts. Spawning does not advance it, so the scatter of
-    # the sampled halos is the same with and without include_unresolved: the
-    # difference at every node is the unresolved [CII] alone.
+    # The averages over the unresolved halos use the fixed default seed, not the
+    # generator shared by all node redshifts, so the scatter of the sampled halos is
+    # the same with and without include_unresolved: the difference at every node is
+    # the unresolved [CII] alone, whatever the seed and the order of the nodes.
     # Fewer draws per mass, to keep the test short.
     fast_grid = functools.partial(grid_unresolved_halos, n_draws=2_000)
     monkeypatch.setattr(cii_lightcone, "grid_unresolved_halos", fast_grid)
@@ -219,15 +254,12 @@ def test_include_unresolved_keeps_sampled_scatter(subsampler_run, monkeypatch):
     )
 
     assert len(without) > 1
-    # gen_coeval spawns one child per node redshift, in order.
-    children = np.random.default_rng(4).spawn(len(without))
-    for a, b, child in zip(without, with_unresolved, children, strict=True):
+    for a, b in zip(without, with_unresolved, strict=True):
         unresolved = fast_grid(
             subsampler_run.initial_conditions,
             a.redshift,
             models=["deLooze14"],
             inputs=subsampler_run.inputs,
-            seed=child,
         )["deLooze14"]
         np.testing.assert_allclose(
             b.cii_intensity - a.cii_intensity,
@@ -235,6 +267,45 @@ def test_include_unresolved_keeps_sampled_scatter(subsampler_run, monkeypatch):
             rtol=1e-10,
             atol=1e-10 * max(unresolved.max(), 1e-300),
         )
+
+    # The last node computed alone, with another seed, as a resumed job would.
+    alone = [
+        cii_lightcone.gen_coeval(
+            without[-1].redshift,
+            "deLooze14",
+            subsampler_run.cache_dir,
+            seed=9,
+            inputs=subsampler_run.inputs,
+            include_unresolved=include,
+        )
+        for include in (False, True)
+    ]
+    np.testing.assert_allclose(
+        alone[1].cii_intensity - alone[0].cii_intensity,
+        unresolved,
+        rtol=1e-10,
+        atol=1e-10 * max(unresolved.max(), 1e-300),
+    )
+
+
+def test_mean_halo_properties_are_deterministic():
+    # With the default seed the means depend only on the inputs, the redshift and
+    # the masses, not on what was computed before.
+    inputs = p21c.InputParameters.from_template("latest-discrete", random_seed=1)
+    masses = np.array([3e8, 1e9])
+    first = mean_halo_properties(
+        inputs, REDSHIFT, masses, models=["deLooze14"], n_draws=2_000
+    )
+    mean_halo_properties(inputs, 8.0, masses[::-1], models=["deLooze14"], n_draws=2_000)
+    again = mean_halo_properties(
+        inputs, REDSHIFT, masses, models=["deLooze14"], n_draws=2_000
+    )
+    for key in ("sfr", "deLooze14"):
+        np.testing.assert_array_equal(first[key], again[key])
+    other = mean_halo_properties(
+        inputs, REDSHIFT, masses, models=["deLooze14"], n_draws=2_000, seed=None
+    )
+    assert not np.array_equal(first["deLooze14"], other["deLooze14"])
 
 
 @pytest.mark.parametrize("model", ["Vallini15", "Horlaville24"])
@@ -338,17 +409,19 @@ def test_unresolved_mass_range():
     assert m_min == pytest.approx(10**inputs.astro_params.M_TURN_STELLAR_FEEDBACK / 50)
     assert m_max == 1e9
 
+    # With minihalos, 21cmFAST integrates from M_MIN_INTEGRAL = 1e5 Msun.
+    minihalos = p21c.InputParameters.from_template(
+        "minihalos-discrete", random_seed=1
+    ).evolve_input_structs(SAMPLER_MIN_MASS=1e9)
+    assert unresolved_mass_range(minihalos) == (1e5, 1e9)
+
 
 @pytest.mark.parametrize(
     ("template", "changes", "match"),
     [
-        ("minihalos-discrete", {}, "USE_MCGS"),
         ("latest", {}, "CHMF-SAMPLER"),
-        (
-            "latest-discrete",
-            {"USE_REIONIZATION_PHOTOHEATING_FEEDBACK": True},
-            "USE_REIONIZATION_PHOTOHEATING_FEEDBACK",
-        ),
+        ("latest-discrete", {"PERTURB_ON_HIGH_RES": True}, "PERTURB_ON_HIGH_RES"),
+        ("latest-discrete", {"M_MIN_in_Mass": False}, "M_MIN_in_Mass"),
     ],
 )
 def test_unsupported_runs_raise(template, changes, match):
@@ -474,16 +547,15 @@ def test_chmf_counts_match_sampled_halos(sampled_halos):
     # bin, within Poisson noise.
     inputs = sampled_halos.inputs
     edges = np.geomspace(SAMPLED_MASS_RANGE[0], 1e10, 11)
-    with c_state(inputs, broadcast_inputs=True, sigma=True):
-        delta = sampled_halos.initial_conditions.get("lowres_density").astype(float)
-        delta = delta.ravel() * lib.dicke(REDSHIFT)
-        expected = integrate_chmf_interval(
-            inputs=inputs,
-            redshift=REDSHIFT,
-            lnm_lower=np.log(edges[:-1]),
-            lnm_upper=np.log(edges[1:]),
-            cond_values=delta,
-        ).sum(axis=0)
+    delta = sampled_halos.initial_conditions.get("lowres_density").astype(float)
+    delta = delta.ravel() * get_growth_factor(inputs=inputs, redshift=REDSHIFT)
+    expected = integrate_chmf_interval(
+        inputs=inputs,
+        redshift=REDSHIFT,
+        lnm_lower=np.log(edges[:-1]),
+        lnm_upper=np.log(edges[1:]),
+        cond_values=delta,
+    ).sum(axis=0)
     counts, _ = np.histogram(sampled_halos.masses, edges)
 
     assert counts.min() > 1000
@@ -648,7 +720,7 @@ def test_per_halo_means_match_sampled_halos(closure_runs, key: str):
     means = mean_halo_properties(
         run.inputs, REDSHIFT, grid, models, seed=0, stellar_fraction="halos"
     )[key]
-    for lower, upper in zip(PER_HALO_EDGES[:-1], PER_HALO_EDGES[1:], strict=True):
+    for lower, upper in itertools.pairwise(PER_HALO_EDGES):
         in_bin = (masses >= lower) & (masses < upper)
         sampled = values[in_bin].sum()
         sigma = np.sqrt((values[in_bin] ** 2).sum()) / sampled
@@ -701,3 +773,174 @@ def test_mass_range_and_stellar_fraction_are_checked(subsampler_run):
         mean_halo_properties(
             inputs, REDSHIFT, np.array([1e9]), [], stellar_fraction="median"
         )
+
+
+# --- minihalos, reionization feedback and median relations -------------------------
+
+
+@pytest.mark.parametrize("median", [False, True])
+def test_draws_at_turnovers_match_21cmfast(median: bool):
+    # The halo properties at the turnover masses of a cell with feedback, rescaled
+    # from those of a cell without feedback, are those 21cmFAST computes there.
+    inputs = p21c.InputParameters.from_template(
+        ["minihalos-discrete", "size-tiny"], random_seed=1
+    ).evolve_input_structs(HALO_SCALING_RELATIONS_MEDIAN=median)
+    n = inputs.simulation_options.HII_DIM
+    n_draws = 2_000
+    quantiles = (np.arange(n_draws) + 0.5) / n_draws
+    rng = np.random.default_rng(3)
+    deviates = tuple(norm.ppf(rng.permutation(quantiles)) for _ in range(3))
+    masses = np.array([2e5, 3e6, 1e8, 9e8])
+    reference = cii_unresolved._reference_draws(inputs, REDSHIFT, masses, deviates)
+
+    cell = (1, 2, 3)
+    position = (np.array(cell) + 0.5) * inputs.simulation_options.BOX_LEN / n
+    # Lyman-Werner background, relative velocity, photo-ionisation rate and
+    # reionization redshift of the cell: weak, strong and no reionization feedback.
+    for values in [(0.5, 20.0, 0.3, 8.5), (3.0, 40.0, 1.0, 9.5), (0.01, 5.0, 0.0, 0.0)]:
+        grids = {
+            name: np.zeros((n, n, n), dtype=np.float32)
+            for name in ("J_21_LW_grid", "vcb_grid", "Gamma12_grid", "z_re_grid")
+        }
+        for grid, value in zip(grids.values(), values, strict=True):
+            grid[cell] = value
+        expected = convert_halo_properties(
+            redshift=REDSHIFT,
+            inputs=inputs,
+            halo_masses=np.repeat(masses, n_draws),
+            halo_coords=np.tile(position, (masses.size * n_draws, 1)),
+            star_rng=np.tile(deviates[0], masses.size),
+            sfr_rng=np.tile(deviates[1], masses.size),
+            xray_rng=np.tile(deviates[2], masses.size),
+            **grids,
+        )
+        mturns = float(expected["mturn_acg"][0]), float(expected["mturn_mcg"][0])
+        star, sfr, _ = cii_unresolved._draws_at_turnovers(
+            inputs, REDSHIFT, masses, reference, deviates[1], *mturns
+        )
+        expected_star = expected["stellar_mass_acg"].reshape(star.shape)
+        expected_sfr = expected["sfr_acg"].reshape(sfr.shape).astype(np.float64)
+        # 21cmFAST gives NaN for the SFR of halos without stars.
+        expected_sfr = np.nan_to_num(expected_sfr)
+
+        np.testing.assert_allclose(star, expected_star, rtol=1e-6)
+        np.testing.assert_array_equal(sfr > 0, expected_sfr > 0)
+        # The float32 SFR of 21cmFAST has few digits just above its underflow.
+        normal = expected_sfr > 1e3 * np.finfo(np.float32).tiny
+        np.testing.assert_allclose(sfr[normal], expected_sfr[normal], rtol=1e-5)
+
+
+def test_cell_turnover_masses_follow_the_previous_boxes(feedback_run):
+    # The turnover masses of each cell come from the Lyman-Werner background of the
+    # previous TsBox, the relative velocity of the initial conditions, and the
+    # photo-ionisation rate and reionization redshift of the previous IonizedBox.
+    run = feedback_run
+    mturn_acg, mturn_mcg = cell_turnover_masses(
+        run.initial_conditions,
+        REDSHIFT,
+        inputs=run.inputs,
+        previous_spin_temp=run.previous_spin_temp,
+        previous_ionize_box=run.previous_ionize_box,
+    )
+    cells = (np.array([0, 3, 7, 9]), np.array([0, 5, 2, 9]), np.array([0, 1, 8, 4]))
+    expected_acg, expected_mcg = compute_mturns(
+        inputs=run.inputs,
+        redshifts=np.full(4, REDSHIFT),
+        J_LW_21=run.previous_spin_temp.get("J_21_LW")[cells],
+        v_cb=run.initial_conditions.get("lowres_vcb")[cells],
+        ionisation_rate_G12=run.previous_ionize_box.get("ionisation_rate_G12")[cells],
+        z_reion=run.previous_ionize_box.get("z_reion")[cells],
+    )
+
+    np.testing.assert_allclose(mturn_acg[cells], expected_acg, rtol=1e-6)
+    np.testing.assert_allclose(mturn_mcg[cells], expected_mcg, rtol=1e-6)
+    assert mturn_mcg.max() > 1.1 * mturn_mcg.min()
+
+
+def test_feedback_sfr_matches_emissivity_fields(feedback_run):
+    # With minihalos, reionization feedback and median relations, the sub-sampler
+    # SFR of the atomic-cooling galaxies, with the turnover masses of each cell, is
+    # what 21cmFAST adds to the EmissivityFields.
+    expected, total = subsampler_sfr_grid(feedback_run)
+    grids = grid_unresolved_halos(
+        feedback_run.initial_conditions,
+        REDSHIFT,
+        models=[],
+        inputs=feedback_run.inputs,
+        previous_spin_temp=feedback_run.previous_spin_temp,
+        previous_ionize_box=feedback_run.previous_ionize_box,
+    )
+
+    assert expected.sum() > 0.01 * total
+    np.testing.assert_allclose(grids["sfr"].sum(), expected.sum(), rtol=1e-2)
+    np.testing.assert_allclose(
+        grids["sfr"], expected, rtol=2e-2, atol=2e-3 * expected.max()
+    )
+
+
+def test_median_relations_match_the_integrals_mean():
+    # With median relations, the integrals of 21cmFAST take the mean SFR of a halo
+    # as its median times exp(sigma_star^2 / 2) exp(sigma_sfr_lim^2 / 2). The
+    # default stellar fraction reproduces it; the relations of sampled halos give
+    # the true mean, which is higher since the SFR scatter grows below 1e10 Msun.
+    inputs = p21c.InputParameters.from_template(
+        "latest-discrete", random_seed=1
+    ).evolve_input_structs(HALO_SCALING_RELATIONS_MEDIAN=True)
+    ap = inputs.astro_params.cdict
+    masses = np.array([1e8, 1e9, 5e9])
+    zeros = np.zeros(masses.size)
+    median = convert_halo_properties(
+        redshift=REDSHIFT,
+        inputs=inputs,
+        halo_masses=masses,
+        star_rng=zeros,
+        sfr_rng=zeros,
+        xray_rng=zeros,
+    )["sfr_acg"].astype(np.float64)
+    expected = (
+        median
+        * integral_stellar_ratio(inputs, masses)
+        * np.exp(0.5 * ap["SIGMA_STAR"] ** 2 + 0.5 * ap["SIGMA_SFR_LIM"] ** 2)
+    )
+    integrals = mean_halo_properties(inputs, REDSHIFT, masses, [])["sfr"]
+    halos = mean_halo_properties(
+        inputs, REDSHIFT, masses, [], stellar_fraction="halos"
+    )["sfr"]
+
+    np.testing.assert_allclose(integrals, expected, rtol=1e-2)
+    assert np.all(halos / integrals > 1.05)
+
+
+def test_gen_coeval_include_unresolved_with_feedback(feedback_run, monkeypatch):
+    # gen_coeval gives the sub-sampler halos the turnover masses of the boxes of the
+    # previous node redshift, from which it computes the sampled halos.
+    fast_grid = functools.partial(grid_unresolved_halos, n_draws=2_000)
+    monkeypatch.setattr(cii_lightcone, "grid_unresolved_halos", fast_grid)
+    run = feedback_run
+    sampled, total = (
+        gen_coeval(
+            REDSHIFT,
+            "deLooze14",
+            run.cache_dir,
+            seed=4,
+            inputs=run.inputs,
+            include_unresolved=include,
+        )
+        for include in (False, True)
+    )
+    unresolved = fast_grid(
+        run.initial_conditions,
+        REDSHIFT,
+        models=["deLooze14"],
+        inputs=run.inputs,
+        previous_spin_temp=run.previous_spin_temp,
+        previous_ionize_box=run.previous_ionize_box,
+    )["deLooze14"]
+
+    assert unresolved.sum() > 0
+    np.testing.assert_allclose(
+        total.cii_intensity - sampled.cii_intensity,
+        unresolved,
+        rtol=1e-10,
+        atol=1e-10 * unresolved.max(),
+    )

@@ -198,9 +198,15 @@ def gen_coeval(
         If True, add the [CII] emission of the halos below ``SAMPLER_MIN_MASS``,
         which are not in the ``HaloCatalog``, computed as 21cmFAST computes their
         contribution to the ``EmissivityFields``; see
-        :func:`~.cii_unresolved.grid_unresolved_halos`. Its averages use a child of
-        the generator of ``seed``, so the [CII] of the sampled halos is the same
-        with and without this option.
+        :func:`~.cii_unresolved.grid_unresolved_halos`. Its averages over the halo
+        scatter use a fixed seed, independent of ``seed``: they are deterministic,
+        so the same node gives the same box whether it is computed alone, resumed
+        or as part of a lightcone, and the [CII] of the sampled halos is the same
+        with and without this option. These halos are given the stellar fraction of
+        the 21cmFAST integrals, so that their SFR is what 21cmFAST adds to the
+        ``EmissivityFields``; with ``USE_UPPER_STELLAR_TURNOVER`` this makes them
+        1-3% fainter than sampled halos of the same mass (see
+        :mod:`~.cii_unresolved`).
 
     Returns
     -------
@@ -289,14 +295,16 @@ def gen_coeval(
     positions = perturbed.get("halo_coords")[: perturbed.n_halos] / cell_size
     cii_intensity = _cic_grid(positions, intensity, resolution)
     if include_unresolved:
-        # A child generator: spawning does not advance ``rng``, so the scatter of the
-        # sampled halos at this and later redshifts does not depend on this option.
+        # The averages use the fixed default seed, not ``rng``: they do not depend on
+        # the order in which the node redshifts are computed, and the scatter of the
+        # sampled halos does not depend on this option.
         cii_intensity += grid_unresolved_halos(
             initial_conditions,
             z,
             models=[model],
             inputs=inputs,
-            seed=rng.spawn(1)[0],
+            # The turnover masses of the integrals come from the same boxes.
+            **previous,
         )[model]
 
     emissivity_fields = _cached_path(run, "EmissivityFields", z)

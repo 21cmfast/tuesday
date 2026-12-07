@@ -1,5 +1,7 @@
 """Tests of the [CII] luminosity, flux and surface-brightness calculations."""
 
+import warnings
+
 import numpy as np
 import pytest
 from astropy import constants as const
@@ -7,11 +9,14 @@ from astropy import units as un
 from astropy.cosmology import FlatLambdaCDM, Planck18, z_at_value
 
 from tuesday.core.postprocessing.line_intensities import (
+    CII_MODEL_REDSHIFTS,
     CII_MODELS,
     FLUX_UNIT,
     NU_CII_REST,
     cii_flux,
     cii_luminosity,
+    CIIModelRangeWarning,
+    check_cii_model_redshift,
     cii_surface_brightness,
     halo_metallicity,
     validate_cii_model,
@@ -22,7 +27,12 @@ N_HALOS = 20_000
 OTHER_COSMO = FlatLambdaCDM(H0=60.0, Om0=0.4)
 
 
-def luminosity(model: str, seed: int = 0, sfr: un.Quantity | None = None) -> np.ndarray:
+def luminosity(
+    model: str,
+    seed: int = 0,
+    sfr: un.Quantity | None = None,
+    redshift: float = REDSHIFT,
+) -> np.ndarray:
     """[CII] luminosity in Lsun of identical halos with SFR = 10 Msun/yr."""
     if sfr is None:
         sfr = np.full(N_HALOS, 10.0) * un.Msun / un.yr
@@ -30,7 +40,7 @@ def luminosity(model: str, seed: int = 0, sfr: un.Quantity | None = None) -> np.
         sfr=sfr,
         metallicity=np.full(N_HALOS, 0.2),
         halo_mass=np.full(N_HALOS, 1e11) * un.Msun,
-        redshift=REDSHIFT,
+        redshift=redshift,
         model=model,
         seed=seed,
     ).to_value(un.Lsun)
@@ -83,6 +93,49 @@ def test_lagache18_relation():
     np.testing.assert_allclose(
         np.median(np.log10(luminosity("Lagache18"))), expected, atol=0.02
     )
+
+
+# --- calibrated redshift ranges ---------------------------------------------------
+
+
+@pytest.mark.parametrize(("model", "z_range"), CII_MODEL_REDSHIFTS.items())
+def test_model_outside_its_redshift_range_warns(model: str, z_range: tuple):
+    z_min, z_max = z_range
+    outside = [z_max + 0.5] + ([z_min - 0.5] if z_min > 0 else [])
+    for redshift in outside:
+        with pytest.warns(CIIModelRangeWarning, match=f"'{model}' was calibrated"):
+            luminosity(model, redshift=redshift)
+
+
+@pytest.mark.parametrize(("model", "z_range"), CII_MODEL_REDSHIFTS.items())
+def test_model_inside_its_redshift_range_does_not_warn(model: str, z_range: tuple):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CIIModelRangeWarning)
+        for redshift in z_range:
+            luminosity(model, redshift=redshift)
+
+
+@pytest.mark.parametrize("model", sorted(set(CII_MODELS) - set(CII_MODEL_REDSHIFTS)))
+def test_redshift_independent_models_are_not_checked(model: str):
+    # Vallini15 and deLooze14 have no redshift dependence and no calibrated range.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", CIIModelRangeWarning)
+        check_cii_model_redshift(model, 25.0)
+
+
+def test_lagache18_negative_slope_is_flagged():
+    # Above z = 20 the slope 1.4 - 0.07 z is negative: fainter halos are brighter.
+    with pytest.warns(CIIModelRangeWarning, match="negative") as record:
+        check_cii_model_redshift("Lagache18", 25.0)
+    assert len(record) == 1
+    with pytest.warns(CIIModelRangeWarning) as record:
+        check_cii_model_redshift("Lagache18", 10.0)
+    assert "negative" not in str(record[0].message)
+
+
+def test_redshift_check_rejects_unknown_model():
+    with pytest.raises(ValueError, match="Unknown \\[CII\\] model"):
+        check_cii_model_redshift("Silva15", 7.0)
 
 
 # --- halo_metallicity -------------------------------------------------------------

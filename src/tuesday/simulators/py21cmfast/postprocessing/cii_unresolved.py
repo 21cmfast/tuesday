@@ -33,23 +33,58 @@ and over the scatter of the [CII] model, with the same 21cmFAST relations as for
 sampled halos (:func:`py21cmfast.wrapper.cfuncs.convert_halo_properties`), except
 for the stellar fraction (see :func:`integral_stellar_ratio`).
 
-Only runs without minihalos (``USE_MCGS``), without reionization feedback on the
-turnover mass (``USE_REIONIZATION_PHOTOHEATING_FEEDBACK``), with ``M_MIN_in_Mass``,
-without ``PERTURB_ON_HIGH_RES``, with cubic boxes and with mean (not median) scaling
-relations are supported. (21cmFAST itself allows only the Sheth-Tormen and
+The stellar fraction is a choice, and it makes a step at ``SAMPLER_MIN_MASS``.
+21cmFAST gives sampled halos the double power law of ``USE_UPPER_STELLAR_TURNOVER``,
+but its CHMF integrals the single power law ``F_STAR10_ACG (M / 1e10)^ALPHA_STAR_ACG``.
+By default (``stellar_fraction="integrals"``) the halos below ``SAMPLER_MIN_MASS``
+follow the integrals, so that their SFR is the one 21cmFAST adds to the
+``EmissivityFields`` and their [CII] is consistent with the 21-cm signal of the run.
+They are then fainter than sampled halos of the same mass: far below the pivot mass
+``Mp`` their stellar mass and SFR are lower by the factor
+``1 + (Mp / 1e10)^(ALPHA_UPPER - ALPHA_STAR_ACG)``, about 1.026 for the default
+parameters. For the ``latest-discrete`` template at z = 7 and 1e9-5e9 Msun, the ratio
+of the mean of sampled halos to that of the integrals is 1.016-1.023 for the SFR,
+1.014-1.024 for deLooze14 and Lagache18, 1.022-1.032 for Vallini15, and 1.002-1.003
+for Horlaville24, which depends mostly on the halo mass. ``stellar_fraction="halos"``
+removes the step, but then the SFR of these halos no longer matches the
+``EmissivityFields``.
+
+With minihalos (``USE_MCGS``) or reionization feedback
+(``USE_REIONIZATION_PHOTOHEATING_FEEDBACK``), the turnover masses vary from cell to
+cell (:func:`cell_turnover_masses`), and the cell totals are tabulated in the
+density and the turnover masses (:func:`unresolved_cell_totals`). With minihalos the
+integral starts at 1e5 Msun. As for the sampled halos, only the atomic-cooling
+galaxies of a halo emit [CII]; the molecular-cooling galaxies enter through the SFR
+scatter, which depends on the total stellar mass of the halo.
+
+With median scaling relations (``HALO_SCALING_RELATIONS_MEDIAN``), the integrals of
+21cmFAST approximate the mean SFR of a halo with the lower limit ``SIGMA_SFR_LIM`` of
+the SFR scatter, which underestimates the true mean of the median relations (by
+about 14% at 1e8 Msun and 4% at 5e9 Msun for ``SIGMA_STAR = 0.24``,
+``SIGMA_SFR_LIM = 0.093`` and ``SIGMA_SFR_INDEX = -0.0188``). The SFR scatter
+grows as the stellar mass falls, so the difference is much larger for small halos
+with a steep ``SIGMA_SFR_INDEX``: for the ``minihalos-discrete`` template with
+median relations at z = 7, without feedback, the true mean is 2.5 times that of the
+integrals at 1e9 Msun, 5 times at 1e8 Msun and 20 times at 3e6 Msun. By default the
+SFR of the halos is rescaled to the mean of the integrals, so that it matches the
+``EmissivityFields``; ``stellar_fraction="halos"`` gives the true mean.
+
+Runs with ``PERTURB_ON_HIGH_RES``, non-cubic boxes, or without ``M_MIN_in_Mass`` and
+minihalos are not supported. (21cmFAST itself allows only the Sheth-Tormen and
 Press-Schechter mass functions for discrete halos, for which it does not rescale the
 integrated emission to a global mean.)
 """
 
+import itertools
 from collections.abc import Sequence
 
 import numpy as np
 import py21cmfast as p21c
 from astropy import units as un
-from py21cmfast.c_21cmfast import lib
-from py21cmfast.drivers._global_initialization import c_state
 from py21cmfast.wrapper.cfuncs import (
     convert_halo_properties,
+    get_atomic_cooling_mass_threshold,
+    get_growth_factor,
     integrate_chmf_interval,
 )
 from scipy.stats import norm
@@ -64,31 +99,38 @@ from tuesday.core.postprocessing.line_intensities import (
 )
 
 
+#: Lower mass limit of the 21cmFAST integrals with minihalos, in Msun
+#: (``M_MIN_INTEGRAL`` of ``hmf.h``, which is not exposed to Python).
+_M_MIN_INTEGRAL = 1e5
+
+#: Number of halos passed to one call of ``convert_halo_properties``.
+_HALOS_PER_CALL = 2_000_000
+
+
 def _check_supported(inputs: p21c.InputParameters) -> None:
     """Raise if the run uses options that are not implemented here."""
     so, mo, ao = inputs.simulation_options, inputs.matter_options, inputs.astro_options
     unsupported = {
         "SOURCE_MODEL must be 'CHMF-SAMPLER'": mo.SOURCE_MODEL != "CHMF-SAMPLER",
-        "USE_MCGS (minihalos) is not supported": ao.USE_MCGS,
-        # The turnover mass of each cell would then depend on the IonizedBox of the
-        # previous node redshift.
-        "USE_REIONIZATION_PHOTOHEATING_FEEDBACK is not supported": (
-            ao.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+        # Without minihalos the lower mass limit would be a virial temperature.
+        "M_MIN_in_Mass=False is not supported without USE_MCGS": (
+            not ao.M_MIN_in_Mass and not ao.USE_MCGS
         ),
-        "M_MIN_in_Mass=False is not supported": not ao.M_MIN_in_Mass,
         "PERTURB_ON_HIGH_RES is not supported": mo.PERTURB_ON_HIGH_RES,
         "NON_CUBIC_FACTOR != 1 is not supported": so.NON_CUBIC_FACTOR != 1,
-        "HALO_SCALING_RELATIONS_MEDIAN is not supported": (
-            ao.HALO_SCALING_RELATIONS_MEDIAN
-        ),
     }
     problems = [message for message, bad in unsupported.items() if bad]
     if problems:
         raise NotImplementedError(
-            "The [CII] of halos below the sampler mass is only implemented for "
-            "discrete-halo runs without minihalos or reionization feedback: "
-            f"{'; '.join(problems)}."
+            "The [CII] of halos below the sampler mass is not implemented for this "
+            f"run: {'; '.join(problems)}."
         )
+
+
+def _has_turnover_feedback(inputs: p21c.InputParameters) -> bool:
+    """Whether the turnover masses of the run vary from cell to cell."""
+    ao = inputs.astro_options
+    return bool(ao.USE_MCGS or ao.USE_REIONIZATION_PHOTOHEATING_FEEDBACK)
 
 
 def _validate_models(inputs: p21c.InputParameters, models: Sequence[str]) -> None:
@@ -110,8 +152,8 @@ def unresolved_mass_range(inputs: p21c.InputParameters) -> tuple[float, float]:
 
     The lower limit is ``minimum_source_mass`` of 21cmFAST (``hmf.c``), which is
     not exposed to Python: ``M_TURN_STELLAR_FEEDBACK / 50`` for discrete halos
-    without minihalos and with ``M_MIN_in_Mass``. The upper limit is
-    ``SAMPLER_MIN_MASS``.
+    without minihalos and with ``M_MIN_in_Mass``, and ``M_MIN_INTEGRAL = 1e5`` Msun
+    with minihalos (``USE_MCGS``). The upper limit is ``SAMPLER_MIN_MASS``.
 
     Parameters
     ----------
@@ -129,7 +171,10 @@ def unresolved_mass_range(inputs: p21c.InputParameters) -> tuple[float, float]:
         If the run uses options that are not supported (see the module notes).
     """
     _check_supported(inputs)
-    m_min = inputs.astro_params.cdict["M_TURN_STELLAR_FEEDBACK"] / 50.0
+    if inputs.astro_options.USE_MCGS:
+        m_min = _M_MIN_INTEGRAL
+    else:
+        m_min = inputs.astro_params.cdict["M_TURN_STELLAR_FEEDBACK"] / 50.0
     return m_min, inputs.simulation_options.SAMPLER_MIN_MASS
 
 
@@ -173,28 +218,226 @@ def integral_stellar_ratio(
     return (masses / 1e10) ** alpha / double
 
 
+def cell_turnover_masses(
+    initial_conditions: p21c.InitialConditions,
+    redshift: float,
+    inputs: p21c.InputParameters | None = None,
+    previous_spin_temp: p21c.TsBox | None = None,
+    previous_ionize_box: p21c.IonizedBox | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Turnover masses of the atomic- and molecular-cooling galaxies of each cell.
+
+    With minihalos (``USE_MCGS``) or reionization feedback
+    (``USE_REIONIZATION_PHOTOHEATING_FEEDBACK``), 21cmFAST sets the turnover masses
+    of each low-resolution cell from the boxes of the previous node redshift
+    (``get_log10_turnovers``): the Lyman-Werner background ``J_21_LW`` of the
+    ``TsBox`` and the relative velocity ``lowres_vcb`` of the initial conditions
+    (with ``V_CB_MODEL='FLUCTS'``) for minihalos, and the photo-ionisation rate and
+    reionization redshift of the ``IonizedBox`` for reionization feedback. Above
+    ``Z_HEAT_MAX`` there is no feedback. The CHMF integral of the Lagrangian cell
+    ``i`` uses the turnover masses of cell ``i``.
+
+    The turnover masses are computed by 21cmFAST itself: a halo is placed at the
+    centre of each cell, and
+    :func:`py21cmfast.wrapper.cfuncs.convert_halo_properties` returns its turnover
+    masses.
+
+    Parameters
+    ----------
+    initial_conditions : py21cmfast.InitialConditions
+        Initial conditions of the run.
+    redshift : float
+        Redshift of the halos.
+    inputs : py21cmfast.InputParameters, optional
+        Input parameters of the run; if None, those of ``initial_conditions``.
+    previous_spin_temp : py21cmfast.TsBox, optional
+        ``TsBox`` of the previous node redshift, for runs with minihalos. If None,
+        there is no Lyman-Werner background, as at the first node redshift.
+    previous_ionize_box : py21cmfast.IonizedBox, optional
+        ``IonizedBox`` of the previous node redshift, for runs with reionization
+        feedback. If None, there is no feedback, as at the first node redshift.
+
+    Returns
+    -------
+    mturn_acg, mturn_mcg : np.ndarray
+        Turnover masses (Msun) of the atomic- and molecular-cooling galaxies, of the
+        low-resolution shape. ``mturn_mcg`` is zero without minihalos.
+    """
+    inputs = initial_conditions.inputs if inputs is None else inputs
+    so, ao = inputs.simulation_options, inputs.astro_options
+    n = so.HII_DIM
+    shape = (n, n, n)
+    zeros = np.zeros(shape, dtype=np.float32)
+
+    def field(box, name: str, used: bool) -> np.ndarray:
+        if not used or box is None:
+            return zeros
+        return np.asarray(box.get(name), dtype=np.float32).reshape(shape)
+
+    feedback = ao.USE_REIONIZATION_PHOTOHEATING_FEEDBACK
+    grids = {
+        "vcb_grid": field(
+            initial_conditions,
+            "lowres_vcb",
+            ao.USE_MCGS and inputs.matter_options.V_CB_MODEL == "FLUCTS",
+        ),
+        "J_21_LW_grid": field(previous_spin_temp, "J_21_LW", ao.USE_MCGS),
+        "Gamma12_grid": field(previous_ionize_box, "ionisation_rate_G12", feedback),
+        "z_re_grid": field(previous_ionize_box, "z_reion", feedback),
+    }
+    # convert_halo_properties passes the memory of its arrays to C as it is laid
+    # out, so the coordinates must be C-contiguous.
+    centres = np.ascontiguousarray(
+        (np.indices(shape).reshape(3, -1).T + 0.5) * (so.BOX_LEN / n)
+    )
+    mturn_acg, mturn_mcg = np.empty(n**3), np.empty(n**3)
+    for start in range(0, n**3, _HALOS_PER_CALL):
+        cells = slice(start, start + _HALOS_PER_CALL)
+        n_cells = len(centres[cells])
+        props = convert_halo_properties(
+            redshift=redshift,
+            inputs=inputs,
+            halo_masses=np.full(n_cells, 1e10),
+            halo_coords=centres[cells],
+            star_rng=np.zeros(n_cells),
+            sfr_rng=np.zeros(n_cells),
+            xray_rng=np.zeros(n_cells),
+            **grids,
+        )
+        mturn_acg[cells] = props["mturn_acg"]
+        mturn_mcg[cells] = props["mturn_mcg"]
+    return mturn_acg.reshape(shape), mturn_mcg.reshape(shape)
+
+
+def _sigma_sfr(inputs: p21c.InputParameters, stellar_mass: np.ndarray) -> np.ndarray:
+    """Scatter of the SFR (natural log) at a total stellar mass (``get_halo_sfr``)."""
+    ap = inputs.astro_params.cdict
+    limit, index = ap["SIGMA_SFR_LIM"], ap["SIGMA_SFR_INDEX"]
+    if limit <= 0:
+        return np.zeros_like(stellar_mass)
+    with np.errstate(divide="ignore"):
+        sigma = index * np.log10(stellar_mass / 1e10) + limit
+    return np.where(stellar_mass > 0, np.maximum(sigma, limit), limit)
+
+
+def _reference_draws(
+    inputs: p21c.InputParameters,
+    redshift: float,
+    masses: np.ndarray,
+    deviates: tuple[np.ndarray, np.ndarray, np.ndarray],
+) -> dict[str, np.ndarray]:
+    """Properties of halos of the given masses without feedback on the turnovers.
+
+    Each halo of ``masses`` gets every draw of the ``deviates`` (``star_rng``,
+    ``sfr_rng``, ``xray_rng``). The halos are placed in a cell with no Lyman-Werner
+    background, relative velocity or ionization, so that their turnover masses are
+    the lowest of the run. Returns arrays of shape ``(len(masses), n_draws)``.
+    """
+    star_rng, sfr_rng, xray_rng = deviates
+    n_draws, n_masses = len(star_rng), len(masses)
+    grids = {}
+    if _has_turnover_feedback(inputs):
+        n = inputs.simulation_options.HII_DIM
+        zeros = np.zeros((n, n, n), dtype=np.float32)
+        names = ("vcb_grid", "J_21_LW_grid", "Gamma12_grid", "z_re_grid")
+        grids = dict.fromkeys(names, zeros)
+    props = convert_halo_properties(
+        redshift=redshift,
+        inputs=inputs,
+        halo_masses=np.repeat(masses, n_draws),
+        halo_coords=np.zeros((n_masses * n_draws, 3)),
+        star_rng=np.tile(star_rng, n_masses),
+        sfr_rng=np.tile(sfr_rng, n_masses),
+        xray_rng=np.tile(xray_rng, n_masses),
+        **grids,
+    )
+    keys = ("stellar_mass_acg", "stellar_mass_mcg", "sfr_acg", "mturn_acg", "mturn_mcg")
+    return {
+        key: props[key].astype(np.float64).reshape(n_masses, n_draws) for key in keys
+    }
+
+
+def _draws_at_turnovers(
+    inputs: p21c.InputParameters,
+    redshift: float,
+    masses: np.ndarray,
+    reference: dict[str, np.ndarray],
+    sfr_rng: np.ndarray,
+    mturn_acg: float,
+    mturn_mcg: float,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Stellar mass and SFR of the reference halos at other turnover masses.
+
+    The turnover masses enter the stellar fractions of 21cmFAST
+    (``get_halo_stellar_mass``) only as the factors ``exp(-Mturn_acg / M)`` and
+    ``exp(-Mturn_mcg / M)``, and no molecular-cooling galaxies form if
+    ``Mturn_acg`` is above the atomic-cooling threshold. The SFR scatter
+    (``get_halo_sfr``) depends on the total stellar mass. The reference draws are
+    rescaled accordingly, with the same deviates.
+
+    Returns the stellar mass and SFR of the atomic-cooling galaxies, and the SFR
+    scatter of each draw, each of shape ``(len(masses), n_draws)``.
+    """
+    ao = inputs.astro_options
+    halo_mass = np.asarray(masses, dtype=float)[:, None]
+    star_ref, sfr_ref = reference["stellar_mass_acg"], reference["sfr_acg"]
+    baryon_ratio = inputs.cosmo_params.OMb / inputs.cosmo_params.OMm
+    # f* is capped at 1 in 21cmFAST: a capped reference halo cannot be rescaled.
+    if np.any(star_ref >= (1 - 1e-6) * baryon_ratio * halo_mass):
+        raise NotImplementedError(
+            "A halo below the sampler mass has a stellar fraction of 1, which cannot "
+            "be rescaled to the turnover masses of each cell."
+        )
+    factor_acg = np.exp(-(mturn_acg - reference["mturn_acg"]) / halo_mass)
+    star_acg = star_ref * factor_acg
+    star_mcg = np.zeros_like(star_acg)
+    if ao.USE_MCGS:
+        atomic_threshold = get_atomic_cooling_mass_threshold(
+            redshifts=redshift, inputs=inputs
+        )
+        if mturn_acg <= atomic_threshold * 1.001:
+            star_mcg = reference["stellar_mass_mcg"] * np.exp(
+                -(mturn_mcg - reference["mturn_mcg"]) / halo_mass
+            )
+    sigma_ref = _sigma_sfr(inputs, star_ref + reference["stellar_mass_mcg"])
+    sigma = _sigma_sfr(inputs, star_acg + star_mcg)
+    # Mean relations shift the lognormal SFR by -sigma^2 / 2; median ones do not.
+    shift = 0.0 if ao.HALO_SCALING_RELATIONS_MEDIAN else 0.5 * (sigma**2 - sigma_ref**2)
+    with np.errstate(over="ignore", invalid="ignore"):
+        sfr = sfr_ref * factor_acg * np.exp(sfr_rng * (sigma - sigma_ref) - shift)
+    sfr = np.nan_to_num(np.where(star_acg > 0, sfr, 0.0), posinf=0.0)
+    # 21cmFAST returns float32 properties, whose smallest values underflow to zero
+    # (such halos do not emit): round in the same way.
+    star_acg = star_acg.astype(np.float32).astype(np.float64)
+    sfr = sfr.astype(np.float32).astype(np.float64)
+    return star_acg, sfr, sigma
+
+
 def mean_halo_properties(
     inputs: p21c.InputParameters,
     redshift: float,
     masses: np.ndarray,
     models: Sequence[str],
     n_draws: int = 100_000,
-    seed: int | np.random.Generator | None = None,
+    seed: int | np.random.Generator | None = 0,
     stellar_fraction: str = "integrals",
+    turnovers: np.ndarray | None = None,
 ) -> dict[str, np.ndarray]:
     """Mean SFR and [CII] luminosity of halos of given masses.
 
     For each mass, ``n_draws`` halos are given the 21cmFAST scatter of the stellar
     mass, SFR and X-ray luminosity. Their stellar mass and SFR are computed with
     :func:`py21cmfast.wrapper.cfuncs.convert_halo_properties`, as for the sampled
-    halos, and, by default, rescaled to the stellar fraction of the 21cmFAST integrals
-    (:func:`integral_stellar_ratio`); their metallicity follows from them with
+    halos, and, by default, rescaled to the relations of the 21cmFAST integrals
+    (see ``stellar_fraction``); their metallicity follows from them with
     :func:`~tuesday.core.postprocessing.line_intensities.halo_metallicity`, the
     relation of 21cmFAST, and their [CII] luminosity, with the scatter of the model,
-    from :func:`~tuesday.core.postprocessing.line_intensities.cii_luminosity`. The
-    means are the averages over these halos. The deviates are stratified (every
-    quantile ``(i + 0.5) / n_draws`` is used once by each of the three), and the
-    same deviates are used at every mass.
+    from :func:`~tuesday.core.postprocessing.line_intensities.cii_luminosity`. As for
+    the sampled halos, only the atomic-cooling galaxies of a halo emit [CII]; with
+    minihalos, the molecular-cooling galaxies enter through the SFR scatter, which
+    depends on the total stellar mass. The means are the averages over these halos.
+    The deviates are stratified (every quantile ``(i + 0.5) / n_draws`` is used once
+    by each of the three), and the same deviates are used at every mass and turnover.
 
     Parameters
     ----------
@@ -210,30 +453,46 @@ def mean_halo_properties(
     n_draws : int, optional
         Number of halos averaged at each mass.
     seed : int or np.random.Generator, optional
-        Seed or generator for the deviates and the [CII] scatter.
+        Seed or generator for the pairing of the deviates and the [CII] scatter.
+        The default, a fixed seed, makes the means deterministic: the same inputs,
+        redshift and masses always give the same means, whatever was computed
+        before. None gives a random seed.
     stellar_fraction : {"integrals", "halos"}, optional
-        Stellar-to-halo mass fraction f*(M) of the halos. ``"integrals"``
-        (default): that of the CHMF integrals of the ``EmissivityFields``, the single
-        power law ``F_STAR10_ACG * (M / 1e10)^ALPHA_STAR_ACG``, so that the SFR
-        matches what 21cmFAST adds for the halos below ``SAMPLER_MIN_MASS``.
-        ``"halos"``: that of sampled halos, e.g. to compare with the halos of a run
-        with a lower ``SAMPLER_MIN_MASS``. With ``USE_UPPER_STELLAR_TURNOVER`` it is
-        the double power law of :func:`integral_stellar_ratio`, about 2.5% higher
-        below the pivot mass for the default parameters; without it the two are the
-        same.
+        Relations of the halos. ``"integrals"`` (default): those of the CHMF
+        integrals of the ``EmissivityFields``, so that the mean SFR matches what
+        21cmFAST adds for the halos below ``SAMPLER_MIN_MASS``. Their stellar
+        fraction is the single power law
+        ``F_STAR10_ACG * (M / 1e10)^ALPHA_STAR_ACG`` (see
+        :func:`integral_stellar_ratio`). With median scaling relations
+        (``HALO_SCALING_RELATIONS_MEDIAN``), the integrals approximate the mean SFR
+        with the SFR scatter ``SIGMA_SFR_LIM``, a lower limit, so the SFR of the
+        halos at each mass and turnover is rescaled to that mean. ``"halos"``: those
+        of sampled halos, e.g. to compare with the halos of a run with a lower
+        ``SAMPLER_MIN_MASS``. With ``USE_UPPER_STELLAR_TURNOVER`` their stellar
+        fraction is the double power law of :func:`integral_stellar_ratio`, about
+        2.5% higher below the pivot mass for the default parameters.
+    turnovers : np.ndarray, optional
+        Pairs of turnover masses ``(Mturn_acg, Mturn_mcg)`` in Msun, of shape
+        ``(n_turnovers, 2)``, e.g. from :func:`cell_turnover_masses`. ``Mturn_mcg``
+        is ignored without minihalos. If None (default), the turnover masses of a
+        cell without feedback.
 
     Returns
     -------
     dict of str to np.ndarray
         ``"sfr"``: mean SFR in Msun/s; one entry per model: mean [CII] luminosity
-        in Lsun.
+        in Lsun. Of shape ``(len(masses),)``, or ``(len(masses), n_turnovers)`` if
+        ``turnovers`` is given.
 
     Raises
     ------
     ValueError
         If a model is unknown, if it needs metallicities and the run was done
-        without ``USE_TS_FLUCT`` and ``USE_METALLICITY``, or if ``stellar_fraction``
-        is not one of the options.
+        without ``USE_TS_FLUCT`` and ``USE_METALLICITY``, if ``stellar_fraction``
+        is not one of the options, or if ``turnovers`` is not of shape
+        ``(n_turnovers, 2)``.
+    NotImplementedError
+        If a halo has a stellar fraction of 1 and ``turnovers`` is given.
     """
     _validate_models(inputs, models)
     if stellar_fraction not in ("integrals", "halos"):
@@ -241,57 +500,99 @@ def mean_halo_properties(
             "stellar_fraction must be 'integrals' or 'halos', not "
             f"{stellar_fraction!r}."
         )
+    if turnovers is not None:
+        turnovers = np.asarray(turnovers, dtype=float)
+        if turnovers.ndim != 2 or turnovers.shape[1] != 2:
+            raise ValueError(
+                "turnovers must be of shape (n_turnovers, 2), not "
+                f"{turnovers.shape}."
+            )
     rng = np.random.default_rng(seed)
     quantiles = (np.arange(n_draws) + 0.5) / n_draws
-    star_rng, sfr_rng, xray_rng = (
-        norm.ppf(rng.permutation(quantiles)) for _ in range(3)
-    )
+    deviates = tuple(norm.ppf(rng.permutation(quantiles)) for _ in range(3))
+    sfr_rng = deviates[1]
     cii_seed = rng.integers(2**32)
     masses = np.asarray(masses, dtype=float)
+    integrals = stellar_fraction == "integrals"
     star_ratio = (
-        integral_stellar_ratio(inputs, masses)
-        if stellar_fraction == "integrals"
-        else np.ones_like(masses)
+        integral_stellar_ratio(inputs, masses) if integrals else np.ones_like(masses)
     )
+    median_mean = integrals and inputs.astro_options.HALO_SCALING_RELATIONS_MEDIAN
+    sigma_limit = inputs.astro_params.cdict["SIGMA_SFR_LIM"]
 
-    out = {key: np.zeros(len(masses)) for key in ("sfr", *models)}
-    for i, mass in enumerate(masses):
-        # Without minihalos or reionization feedback, the halo properties do not
-        # depend on the position of the halo.
-        props = convert_halo_properties(
-            redshift=redshift,
-            inputs=inputs,
-            halo_masses=np.full(n_draws, mass),
-            star_rng=star_rng,
-            sfr_rng=sfr_rng,
-            xray_rng=xray_rng,
-        )
-        # 21cmFAST gives the SFR in Msun/s.
-        sfr = props["sfr_acg"].astype(np.float64) * star_ratio[i]
-        stellar_mass = props["stellar_mass_acg"].astype(np.float64) * star_ratio[i]
-        out["sfr"][i] = sfr.mean()
-
-        # Far below the turnover mass, the float32 SFR of 21cmFAST underflows to
-        # zero: such halos do not emit.
-        forming = sfr > 0
-        if not models or not forming.any():
-            continue
-        sfr_forming = sfr[forming] * un.Msun / un.s
-        metallicity = halo_metallicity(
-            sfr_forming, stellar_mass[forming] * un.Msun, redshift
-        )
-        halo_mass = props["halo_mass"].astype(np.float64)[forming] * un.Msun
-        for model in models:
-            luminosity = cii_luminosity(
-                sfr=sfr_forming,
-                metallicity=metallicity,
-                halo_mass=halo_mass,
-                redshift=redshift,
-                model=model,
-                seed=cii_seed,
-            )
-            out[model][i] = luminosity.to_value(un.Lsun).sum() / n_draws
+    pairs = [None] if turnovers is None else list(turnovers)
+    out = {key: np.zeros((len(masses), len(pairs))) for key in ("sfr", *models)}
+    per_call = max(1, _HALOS_PER_CALL // n_draws)
+    for start in range(0, len(masses), per_call):
+        chunk = masses[start : start + per_call]
+        reference = _reference_draws(inputs, redshift, chunk, deviates)
+        for j, pair in enumerate(pairs):
+            if pair is None:
+                star, sfr = reference["stellar_mass_acg"], reference["sfr_acg"]
+                sigma = _sigma_sfr(inputs, star + reference["stellar_mass_mcg"])
+            else:
+                star, sfr, sigma = _draws_at_turnovers(
+                    inputs, redshift, chunk, reference, sfr_rng, *pair
+                )
+            for i in range(len(chunk)):
+                k = start + i
+                _average_halos(
+                    out,
+                    (k, j),
+                    stellar_mass=star[i] * star_ratio[k],
+                    sfr=sfr[i] * star_ratio[k],
+                    halo_mass=chunk[i],
+                    # The integrals use the SFR scatter SIGMA_SFR_LIM for the mean
+                    # of median relations: rescale the SFR to that mean.
+                    sfr_to_integrals=(
+                        np.exp(sfr_rng * (sigma_limit - sigma[i]))
+                        if median_mean
+                        else None
+                    ),
+                    models=models,
+                    redshift=redshift,
+                    cii_seed=cii_seed,
+                )
+    if turnovers is None:
+        return {key: value[:, 0] for key, value in out.items()}
     return out
+
+
+def _average_halos(
+    out: dict[str, np.ndarray],
+    index: tuple[int, int],
+    stellar_mass: np.ndarray,
+    sfr: np.ndarray,
+    halo_mass: float,
+    sfr_to_integrals: np.ndarray | None,
+    models: Sequence[str],
+    redshift: float,
+    cii_seed: int,
+) -> None:
+    """Store the mean SFR and [CII] luminosity of the draws of one halo mass."""
+    if sfr_to_integrals is not None and sfr.sum() > 0:
+        sfr = sfr * ((sfr * sfr_to_integrals).sum() / sfr.sum())
+    # 21cmFAST gives the SFR in Msun/s.
+    out["sfr"][index] = sfr.mean()
+    # Far below the turnover mass, the float32 SFR of 21cmFAST underflows to zero:
+    # such halos do not emit.
+    forming = sfr > 0
+    if not models or not forming.any():
+        return
+    sfr_forming = sfr[forming] * un.Msun / un.s
+    metallicity = halo_metallicity(
+        sfr_forming, stellar_mass[forming] * un.Msun, redshift
+    )
+    for model in models:
+        luminosity = cii_luminosity(
+            sfr=sfr_forming,
+            metallicity=metallicity,
+            halo_mass=np.full(forming.sum(), halo_mass) * un.Msun,
+            redshift=redshift,
+            model=model,
+            seed=cii_seed,
+        )
+        out[model][index] = luminosity.to_value(un.Lsun).sum() / len(sfr)
 
 
 def unresolved_cell_totals(
@@ -302,9 +603,12 @@ def unresolved_cell_totals(
     n_bins: int = 80,
     n_delta: int = 400,
     n_draws: int = 100_000,
-    seed: int | np.random.Generator | None = None,
+    seed: int | np.random.Generator | None = 0,
     mass_range: tuple[float, float] | None = None,
     stellar_fraction: str = "integrals",
+    previous_spin_temp: p21c.TsBox | None = None,
+    previous_ionize_box: p21c.IonizedBox | None = None,
+    n_turnovers: int = 16,
 ) -> dict[str, np.ndarray]:
     """Totals of the halos below the sampler mass in each Lagrangian cell.
 
@@ -313,6 +617,12 @@ def unresolved_cell_totals(
     (:func:`py21cmfast.wrapper.cfuncs.integrate_chmf_interval`), and multiplied by
     the mean properties of :func:`mean_halo_properties` at the bin centre. The sums
     are tabulated on ``n_delta`` densities and interpolated to each cell.
+
+    With minihalos or reionization feedback, the mean properties also depend on the
+    turnover masses of the cell (:func:`cell_turnover_masses`). Each turnover mass
+    that varies between cells is then tabulated on ``n_turnovers`` values, evenly
+    spaced in its logarithm between its extremes, and the sums are interpolated
+    linearly in the density and the logarithms of the turnover masses.
 
     Parameters
     ----------
@@ -333,7 +643,8 @@ def unresolved_cell_totals(
     n_draws : int, optional
         Number of halos averaged at each mass; see :func:`mean_halo_properties`.
     seed : int or np.random.Generator, optional
-        Seed or generator for :func:`mean_halo_properties`.
+        Seed or generator for :func:`mean_halo_properties`; the default, a fixed
+        seed, makes the result deterministic.
     mass_range : tuple of float, optional
         Halo-mass range (Msun) of the integral. If None (default), the range of the
         halos that 21cmFAST integrates instead of sampling
@@ -342,12 +653,21 @@ def unresolved_cell_totals(
         ``SAMPLER_MIN_MASS`` samples.
     stellar_fraction : {"integrals", "halos"}, optional
         Passed to :func:`mean_halo_properties`.
+    previous_spin_temp : py21cmfast.TsBox, optional
+        ``TsBox`` of the previous node redshift, for runs with minihalos; see
+        :func:`cell_turnover_masses`.
+    previous_ionize_box : py21cmfast.IonizedBox, optional
+        ``IonizedBox`` of the previous node redshift, for runs with reionization
+        feedback; see :func:`cell_turnover_masses`.
+    n_turnovers : int, optional
+        Number of values of each turnover mass that varies between cells.
 
     Returns
     -------
     dict of str to np.ndarray
         Arrays of the low-resolution shape, on the Lagrangian grid: ``"halo_mass"``
-        (Msun), ``"sfr"`` (Msun/s), and one [CII] luminosity (Lsun) per model.
+        (Msun), ``"sfr"`` (Msun/s, of the atomic-cooling galaxies), and one [CII]
+        luminosity (Lsun) per model.
 
     Raises
     ------
@@ -363,8 +683,6 @@ def unresolved_cell_totals(
     if mass_range is None:
         m_min, m_max = unresolved_mass_range(inputs)
     else:
-        # The supported options are still required: the halo properties must not
-        # depend on the position of the halo.
         _check_supported(inputs)
         m_min, m_max = (float(m) for m in mass_range)
         if not 0 < m_min < m_max:
@@ -372,40 +690,105 @@ def unresolved_cell_totals(
                 f"mass_range must be (m_min, m_max) with 0 < m_min < m_max, not "
                 f"{mass_range}."
             )
-    # One backend scope for all the calls, so that no other thread sets up the C
-    # globals for other inputs in between.
-    with c_state(inputs, broadcast_inputs=True, sigma=True):
-        delta = initial_conditions.get("lowres_density").astype(float)
-        delta *= lib.dicke(redshift)
-        if m_min >= m_max:
-            return {key: np.zeros_like(delta) for key in ("halo_mass", "sfr", *models)}
+    delta = initial_conditions.get("lowres_density").astype(float)
+    delta *= get_growth_factor(inputs=inputs, redshift=redshift)
+    if m_min >= m_max:
+        return {key: np.zeros_like(delta) for key in ("halo_mass", "sfr", *models)}
 
-        edges = np.linspace(np.log(m_min), np.log(m_max), n_bins + 1)
-        centres = np.exp(0.5 * (edges[1:] + edges[:-1]))
-        # The table range is widened slightly, as in add_integral_contribution.
-        deltas = np.linspace(delta.min() * 1.001, delta.max() * 1.001, n_delta)
-        counts = integrate_chmf_interval(
-            inputs=inputs,
-            redshift=redshift,
-            lnm_lower=edges[:-1],
-            lnm_upper=edges[1:],
-            cond_values=deltas,
-        )
-        means = mean_halo_properties(
-            inputs,
-            redshift,
-            centres,
-            models,
-            n_draws=n_draws,
-            seed=seed,
-            stellar_fraction=stellar_fraction,
-        )
-    tables = {"halo_mass": counts @ centres}
-    tables.update({key: counts @ values for key, values in means.items()})
-    return {
-        key: np.interp(delta, deltas, table).reshape(delta.shape)
-        for key, table in tables.items()
-    }
+    edges = np.linspace(np.log(m_min), np.log(m_max), n_bins + 1)
+    centres = np.exp(0.5 * (edges[1:] + edges[:-1]))
+    # The table range is widened slightly, as in add_integral_contribution.
+    deltas = np.linspace(delta.min() * 1.001, delta.max() * 1.001, n_delta)
+    counts = integrate_chmf_interval(
+        inputs=inputs,
+        redshift=redshift,
+        lnm_lower=edges[:-1],
+        lnm_upper=edges[1:],
+        cond_values=deltas,
+    )
+    options = {"n_draws": n_draws, "seed": seed, "stellar_fraction": stellar_fraction}
+    totals = {"halo_mass": np.interp(delta, deltas, counts @ centres)}
+    if not _has_turnover_feedback(inputs):
+        means = mean_halo_properties(inputs, redshift, centres, models, **options)
+        for key, values in means.items():
+            totals[key] = np.interp(delta, deltas, counts @ values)
+        return totals
+
+    turnovers = cell_turnover_masses(
+        initial_conditions,
+        redshift,
+        inputs=inputs,
+        previous_spin_temp=previous_spin_temp,
+        previous_ionize_box=previous_ionize_box,
+    )
+    axes = [_TurnoverAxis(values, n_turnovers) for values in turnovers]
+    # The grid points around each cell; only those are computed.
+    corners = list(itertools.product(*(axis.corners() for axis in axes)))
+    codes = np.stack(
+        [ia * axes[1].size + im for (ia, _), (im, _) in corners], axis=-1
+    )
+    needed, index = np.unique(codes, return_inverse=True)
+    index = index.reshape(codes.shape)
+    pairs = np.stack(
+        [
+            axes[0].values[needed // axes[1].size],
+            axes[1].values[needed % axes[1].size],
+        ],
+        axis=-1,
+    )
+    means = mean_halo_properties(
+        inputs, redshift, centres, models, turnovers=pairs, **options
+    )
+    # Linear interpolation in the density, as for the tables of a single turnover.
+    position = (delta.ravel() - deltas[0]) / (deltas[1] - deltas[0])
+    lower = np.clip(np.floor(position).astype(int), 0, n_delta - 2)
+    weight = np.clip(position - lower, 0.0, 1.0)
+    for key, values in means.items():
+        table = counts @ values
+        total = np.zeros(delta.size)
+        for c, ((_, w_acg), (_, w_mcg)) in enumerate(corners):
+            column = index[:, c]
+            corner_weight = w_acg * w_mcg
+            total += corner_weight * (
+                (1 - weight) * table[lower, column] + weight * table[lower + 1, column]
+            )
+        totals[key] = total.reshape(delta.shape)
+    return totals
+
+
+class _TurnoverAxis:
+    """Values of one turnover mass at which the mean halo properties are tabulated.
+
+    A turnover mass that is the same in every cell has a single value; otherwise
+    ``n`` values evenly spaced in its logarithm between its extremes.
+    """
+
+    def __init__(self, cell_values: np.ndarray, n: int):
+        cell_values = np.asarray(cell_values, dtype=float).ravel()
+        low, high = cell_values.min(), cell_values.max()
+        if high <= low * (1 + 1e-6):
+            self.values = np.array([high])
+            self._lower = np.zeros(cell_values.size, dtype=int)
+            self._weight = np.zeros(cell_values.size)
+        else:
+            log_values = np.linspace(np.log10(low), np.log10(high), n)
+            self.values = 10**log_values
+            position = (np.log10(cell_values) - log_values[0]) / (
+                log_values[1] - log_values[0]
+            )
+            self._lower = np.clip(np.floor(position).astype(int), 0, n - 2)
+            self._weight = np.clip(position - self._lower, 0.0, 1.0)
+
+    @property
+    def size(self) -> int:
+        """Number of tabulated values."""
+        return len(self.values)
+
+    def corners(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """Index and interpolation weight of each neighbouring value, for each cell."""
+        if self.size == 1:
+            return [(self._lower, np.ones_like(self._weight))]
+        return [(self._lower, 1 - self._weight), (self._lower + 1, self._weight)]
 
 
 def lagrangian_to_eulerian(
@@ -436,9 +819,8 @@ def lagrangian_to_eulerian(
     """
     inputs = initial_conditions.inputs if inputs is None else inputs
     so = inputs.simulation_options
-    with c_state(inputs, broadcast_inputs=True):
-        growth = lib.dicke(redshift)
-        growth_init = lib.dicke(so.INITIAL_REDSHIFT)
+    growth = get_growth_factor(inputs=inputs, redshift=redshift)
+    growth_init = get_growth_factor(inputs=inputs, redshift=so.INITIAL_REDSHIFT)
     n = so.HII_DIM
     factor = (growth - growth_init) / so.BOX_LEN * n
     factor_2lpt = -(3.0 / 7.0) * (growth**2 - growth_init**2) / so.BOX_LEN * n
@@ -458,7 +840,7 @@ def grid_unresolved_halos(
     redshift: float,
     models: Sequence[str],
     inputs: p21c.InputParameters | None = None,
-    seed: int | np.random.Generator | None = None,
+    seed: int | np.random.Generator | None = 0,
     **kwargs,
 ) -> dict[str, np.ndarray]:
     """Grid the halos below the sampler mass as 21cmFAST does for EmissivityFields.
@@ -480,9 +862,12 @@ def grid_unresolved_halos(
     inputs : py21cmfast.InputParameters, optional
         Input parameters of the run; if None, those of ``initial_conditions``.
     seed : int or np.random.Generator, optional
-        Seed or generator for :func:`mean_halo_properties`.
+        Seed or generator for :func:`mean_halo_properties`; the default, a fixed
+        seed, makes the result deterministic.
     **kwargs
-        Passed to :func:`unresolved_cell_totals`.
+        Passed to :func:`unresolved_cell_totals`; for runs with minihalos or
+        reionization feedback, these include the ``previous_spin_temp`` and
+        ``previous_ionize_box`` of the previous node redshift.
 
     Returns
     -------
