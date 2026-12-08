@@ -406,3 +406,13 @@ def test_healpix():
     )
     assert between.n_pixels == 48
     assert between.lc_redshifts[0] == pytest.approx(7.0, rel=1e-4)
+
+
+def test_follows_the_protocol_of_21cmfast(context):
+    """The lightconers can be passed to py21cmfast.run_lightcone."""
+    protocol = pytest.importorskip("py21cmfast.lightconers")
+    for cls, kw in ((RectilinearLightconer, {}), (AngularLightconer, _ring(4))):
+        lightconer = _between(cls, **kw)
+        assert isinstance(lightconer, protocol.LightconerProtocol)
+        assert isinstance(lightconer.start(context), protocol.LightconeSession)
+    assert isinstance(Snapshot(7.0, {}), protocol.Snapshot)
