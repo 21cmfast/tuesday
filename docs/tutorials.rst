@@ -10,3 +10,4 @@ The following introductory tutorials will help you get started with ``tuesday``:
    tutorials/lc_noise_compare_tools21cm
    tutorials/angular_lightcones
    tutorials/lightcones_on_disk
+   tutorals/ksz
