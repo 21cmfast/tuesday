@@ -22,21 +22,32 @@ There are two layers:
   around it. A subclass says how one slice is made (:meth:`~BracketingLightconer.
   make_field_slice`), and may set up something for each slice first
   (:meth:`~BracketingLightconer.prepare_slice`), which is then shared by all the
-  quantities. :class:`RectilinearLightconer` is written that way.
+  quantities. :class:`RectilinearLightconer` and :class:`AngularLightconer` are
+  written that way.
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from functools import cached_property, partial
-from typing import Any, ClassVar, NamedTuple, Self
+from typing import Any, ClassVar, Literal, NamedTuple, Self
 
 import attrs
 import numpy as np
+from astropy import units
 from astropy.cosmology import FLRW, Planck18, z_at_value
 from astropy.units import Mpc, Quantity, pixel, pixel_scale
+from cosmotile import (
+    make_lightcone_slice_interpolator,
+    make_lightcone_slice_vector_field,
+)
+from scipy.spatial.transform import Rotation
+
+from .healpix import subpixel_lonlat
+from .slices import _plain, samples_first, shell_slice
 
 __all__ = [
+    "AngularLightconer",
     "BracketingLightconer",
     "BracketingSession",
     "Chunk",
@@ -658,3 +669,364 @@ class RectilinearLightconer(BracketingLightconer):
             far.take(slice_.state, axis=2, mode="wrap"),
             kind=kind,
         )
+
+
+# ----------------------------------------------------------------------------------
+# Angular lightcones
+# ----------------------------------------------------------------------------------
+def _rotation_eq(x, y):
+    """Compare two rotations."""
+    if x is None or y is None:
+        return x is None and y is None
+
+    return np.allclose(x.as_matrix(), y.as_matrix())
+
+
+@attrs.define(kw_only=True, slots=False)
+class AngularLightconer(BracketingLightconer):
+    """A lightconer whose slices are sets of directions on the sky.
+
+    Each slice of the lightcone is the field on a spherical shell around the
+    observer, at the directions given by ``latitude`` and ``longitude``, so the
+    lightcone has shape ``(n_pixels, n_slices)``. The (periodic) box is tiled to
+    fill the shell, and sampled on it with cosmotile.
+
+    Each slice is made from the two snapshots around it in one of two ways, which
+    give the same result (to rounding): by sampling each box at the directions, and
+    interpolating the samples in distance, or by interpolating the boxes in
+    distance, cell by cell, and sampling the result. By default the cheaper way is
+    used (:meth:`samples_first`).
+
+    Each pixel can be the mean over several directions (sub-samples), so that
+    pixels larger than the cells average the field instead of aliasing it. Then
+    ``latitude`` and ``longitude`` hold ``n_subsamples * n_pixels`` directions,
+    ordered sub-sample by sub-sample: the first ``n_pixels`` are the first direction
+    of each pixel, and so on (``np.ravel`` of an array of shape
+    ``(n_subsamples, n_pixels)``). The velocity along the line of sight is projected
+    on each direction before the average. :meth:`healpix` makes a lightconer whose
+    slices are HEALPix maps, with sub-sampled pixels if asked.
+
+    Parameters
+    ----------
+    latitude, longitude
+        The directions of the pixels, in radians (1D arrays of the same length).
+        The longitude is between 0 and 2 pi.
+    interpolation_order
+        The order of the interpolation of the box on the shell (0, 1, 3 or 5).
+    origin
+        The position of the observer in the box, in cells. The corner of the box by
+        default.
+    rotation
+        A rotation applied to the directions.
+    tile_first
+        True to sample (tile) the boxes before interpolating them in distance, False
+        to interpolate them first, None (the default) to choose the cheaper for each
+        slice_. It does not change the result, only the time taken.
+    n_subsamples
+        The number of directions averaged in each pixel.
+
+    Other Parameters
+    ----------------
+    All the parameters of :class:`BracketingLightconer`.
+
+    Notes
+    -----
+    The "mean_max" interpolation in distance is not linear in the boxes, so when
+    the boxes are sampled first it is applied at the cells around each direction
+    before they are weighted (or, for ``interpolation_order`` above 1, to the boxes
+    first), which gives the same result as sampling the interpolated box.
+
+    With sub-samples, a driver that applies corrections that are not linear in the
+    fields (such as the velocity-gradient correction and the redshift-space
+    distortions of 21cmFAST) applies them to the averaged pixels, not to each
+    sub-sample.
+    """
+
+    latitude: np.ndarray = attrs.field(eq=attrs.cmp_using(eq=np.allclose))
+    longitude: np.ndarray = attrs.field(eq=attrs.cmp_using(eq=np.allclose))
+    interpolation_order: int = attrs.field(
+        default=1, converter=int, validator=attrs.validators.in_([0, 1, 3, 5])
+    )
+    origin: Quantity = attrs.field(eq=attrs.cmp_using(eq=np.allclose))
+    rotation: Rotation = attrs.field(
+        default=None,
+        eq=attrs.cmp_using(eq=_rotation_eq),
+        validator=attrs.validators.optional(attrs.validators.instance_of(Rotation)),
+    )
+    tile_first: bool | None = attrs.field(
+        default=None,
+        validator=attrs.validators.optional(attrs.validators.instance_of(bool)),
+    )
+    n_subsamples: int = attrs.field(default=1, converter=int)
+
+    los_velocity_fields: ClassVar[tuple[str, ...]] = (
+        "velocity_x",
+        "velocity_y",
+        "velocity_z",
+    )
+
+    @longitude.validator
+    def _longitude_validator(self, attribute, value):
+        if value.ndim != 1:
+            raise ValueError("longitude must be 1-dimensional")
+        if np.any(value < 0) or np.any(value > 2 * np.pi):
+            raise ValueError("longitude must be in the range [0, 2pi]")
+        if value.shape != self.latitude.shape:
+            raise ValueError("longitude and latitude must have the same shape")
+
+    @origin.default
+    def _origin_default(self):
+        return np.zeros(3) * pixel
+
+    @n_subsamples.validator
+    def _n_subsamples_validator(self, attribute, value):
+        if value < 1:
+            raise ValueError("n_subsamples must be at least 1")
+        if self.longitude.size % value:
+            raise ValueError(
+                f"the {self.longitude.size} directions cannot be split into "
+                f"{value} sub-samples per pixel"
+            )
+
+    @classmethod
+    def like_rectilinear(
+        cls,
+        n_cells: int,
+        cell_size: Quantity,
+        match_at_z: float,
+        cosmo: FLRW | None = None,
+        **kw,
+    ) -> Self:
+        """Create an angular lightconer with the same pixel size as a rectilinear one.
+
+        This is useful for comparing the two lightconer types.
+
+        Parameters
+        ----------
+        n_cells
+            The number of cells of the box along each transverse axis.
+        cell_size
+            The comoving size of a cell.
+        match_at_z
+            The redshift at which the angular lightconer should match the
+            rectilinear one. It is also the lowest redshift of the lightcone.
+        cosmo
+            The cosmology to use. The default of the class if None.
+
+        Other Parameters
+        ----------------
+        All other parameters are passed to :meth:`between_redshifts` (which needs at
+        least ``max_redshift``).
+        """
+        if cosmo is None:
+            cosmo = cls.default_cosmo
+        box_len = (n_cells * cell_size).to_value(Mpc)
+        box_size_radians = box_len / cosmo.comoving_distance(match_at_z).value
+
+        lon = np.linspace(0, box_size_radians, n_cells)
+        # This makes the X-values increasing from 0.
+        lat = np.linspace(0, box_size_radians, n_cells)[::-1]
+
+        lon, lat = (x.flatten() for x in np.meshgrid(lon, lat))
+
+        origin_offset = -cosmo.comoving_distance(match_at_z).to(
+            pixel, pixel_scale(cell_size / pixel)
+        )
+        origin = np.array([0, 0, origin_offset.value]) * origin_offset.unit
+        rot = Rotation.from_euler("Y", -np.pi / 2)
+
+        return cls.between_redshifts(
+            min_redshift=match_at_z,
+            resolution=cell_size,
+            latitude=lat,
+            longitude=lon,
+            origin=origin,
+            rotation=rot,
+            cosmo=cosmo,
+            **kw,
+        )
+
+    @classmethod
+    def healpix(
+        cls,
+        nside: int,
+        *,
+        order: Literal["ring", "nested"] = "ring",
+        pixels: Sequence[int] | np.ndarray | None = None,
+        subsample_level: int = 0,
+        **kw,
+    ) -> Self:
+        r"""Create an angular lightconer whose slices are HEALPix maps.
+
+        Each slice is a map of the field on the pixels of a HEALPix grid, on a
+        spherical shell around ``origin`` (the corner of the box by default). The
+        lightcone has shape ``(n_pixels, n_slices)``, so ``lightcone[:, i]`` is the
+        map of slice ``i``, in the pixel order given by ``order``. It can be used
+        directly with healpy and other HEALPix codes.
+
+        Parameters
+        ----------
+        nside
+            The Nside of the maps (a power of 2).
+        order
+            The ordering of the pixels, "ring" or "nested".
+        pixels
+            The distinct indices (in ``order``) of the pixels to include, for a map of
+            part of the sky (e.g. :func:`tuesday.core.lightcones.disc_pixels`). All
+            ``12 * nside**2`` pixels by default.
+        subsample_level
+            If 0 (the default), each pixel takes the value of the field at its
+            centre. If ``k > 0``, each pixel is the mean of the field at the centres
+            of its ``4**k`` sub-pixels
+            (:func:`tuesday.core.lightcones.subpixel_lonlat`). Pixels larger than the
+            cells then average the field instead of aliasing it. The cost grows as
+            ``4**k``.
+
+        Other Parameters
+        ----------------
+        kw
+            If ``min_redshift`` is given (and not None), all other parameters are
+            passed to :meth:`between_redshifts` (e.g. ``min_redshift``,
+            ``max_redshift``, ``resolution``, ``origin``, ``quantities``), otherwise
+            to the constructor (with ``lc_distances`` or ``lc_redshifts``).
+
+        Notes
+        -----
+        The box is tiled periodically. A shell at comoving distance :math:`\chi`
+        crosses a box of side :math:`L` about :math:`\chi / L` times along each axis,
+        so the same structures appear every :math:`L / \chi` radians on the sky. A
+        patch smaller than that has no repeated structures.
+
+        To match ``nside`` and ``subsample_level`` to the cells of the box, use
+        :func:`tuesday.core.lightcones.nside_for_cell_size` and
+        :func:`tuesday.core.lightcones.subsample_level_for_cell_size`.
+        """
+        longitude, latitude = subpixel_lonlat(
+            nside, order=order, subsample_level=subsample_level, pixels=pixels
+        )
+        directions = {
+            "latitude": latitude.to_value(units.rad).ravel(),
+            "longitude": longitude.to_value(units.rad).ravel(),
+            "n_subsamples": 4**subsample_level,
+        }
+        if kw.get("min_redshift") is not None:
+            return cls.between_redshifts(**directions, **kw)
+        kw.pop("min_redshift", None)
+        return cls(**directions, **kw)
+
+    @property
+    def n_pixels(self) -> int:
+        """The number of pixels of each slice_."""
+        return self.longitude.size // self.n_subsamples
+
+    def lightcone_shape(
+        self, context: LightconeContext | None = None
+    ) -> tuple[int, int]:
+        """Return the shape of the lightcone: ``(n_pixels, n_slices)``."""
+        return (self.n_pixels, len(self.lc_distances))
+
+    def samples_first(self, n_cells: int) -> bool:
+        """Whether a slice samples the boxes first, or interpolates them first.
+
+        Parameters
+        ----------
+        n_cells
+            The number of cells of each box.
+
+        Returns
+        -------
+        bool
+            ``tile_first`` if it is set, otherwise whether sampling first is cheaper
+            for boxes of ``n_cells`` cells and all directions of a slice
+            (:func:`tuesday.core.lightcones.samples_first`).
+        """
+        if self.tile_first is not None:
+            return self.tile_first
+        return samples_first(
+            n_cells, self.longitude.size, order=self.interpolation_order
+        )
+
+    def slice_interpolator(self, distance: Quantity | float) -> partial:
+        """Return cosmotile's interpolator onto the slice at a distance.
+
+        Parameters
+        ----------
+        distance
+            The comoving distance of the slice, in cells.
+
+        Returns
+        -------
+        partial
+            The interpolator (:func:`cosmotile.make_lightcone_slice_interpolator`),
+            which averages each pixel over its sub-samples.
+        """
+        latitude, longitude = self.latitude, self.longitude
+        if self.n_subsamples > 1:
+            # cosmotile averages over the first axis.
+            shape = (self.n_subsamples, self.n_pixels)
+            latitude, longitude = latitude.reshape(shape), longitude.reshape(shape)
+
+        return make_lightcone_slice_interpolator(
+            latitude=latitude,
+            longitude=longitude,
+            distance_to_shell=Quantity(distance, pixel),
+            interpolation_order=self.interpolation_order,
+            origin=self.origin,
+            rotation=self.rotation,
+        )
+
+    def prepare_slice(self, slice_: Slice, session: BracketingSession) -> partial:
+        """Make the interpolator onto the slice, used for all its quantities."""
+        return self.slice_interpolator(slice_.distance)
+
+    def make_field_slice(
+        self,
+        near: np.ndarray,
+        far: np.ndarray,
+        slice_: Slice,
+        session: BracketingSession,
+        kind: str = "mean",
+    ) -> np.ndarray:
+        """Make one slice from the boxes of a field in the two snapshots around it."""
+        return shell_slice(
+            lambda a, b: _plain(slice_.interpolate(a, b, kind=kind)),
+            near,
+            far,
+            slice_.state,
+            linear=kind == "mean",
+            sample_first=self.samples_first(np.size(near)),
+        )
+
+    def make_los_velocity_slice(
+        self, slice_: Slice, session: BracketingSession
+    ) -> np.ndarray:
+        """Make one slice of the velocity along the line of sight.
+
+        The three components of the velocity are projected on the direction of each
+        pixel (of each sub-sample, with sub-samples). If the slice samples the boxes
+        first, this is done for each snapshot, and the two are interpolated in
+        distance. Otherwise the boxes are interpolated in distance first.
+        """
+        kind = self.interp_kinds.get("velocity", "mean")
+        interpolator = slice_.state
+        velocities = [
+            [snapshot[field] for field in self.los_velocity_fields]
+            for snapshot in (slice_.near, slice_.far)
+        ]
+
+        if kind == "mean" and self.samples_first(np.size(velocities[0][0])):
+            # cosmotile needs Quantities here, since the pixel coordinates are.
+            los_near, los_far = make_lightcone_slice_vector_field(
+                [
+                    [box << units.dimensionless_unscaled for box in boxes]
+                    for boxes in velocities
+                ],
+                interpolator,
+            )
+            return _plain(slice_.interpolate(los_near, los_far, kind=kind))
+
+        boxes = [
+            slice_.interpolate(near, far, kind=kind) << units.dimensionless_unscaled
+            for near, far in zip(*velocities, strict=True)
+        ]
+        return _plain(next(make_lightcone_slice_vector_field([boxes], interpolator)))

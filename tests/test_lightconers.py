@@ -6,6 +6,7 @@ from astropy import units as un
 from astropy.cosmology import Planck15, Planck18
 
 from tuesday.core.lightcones import (
+    AngularLightconer,
     BracketingLightconer,
     Chunk,
     LightconeContext,
@@ -262,3 +263,146 @@ def test_base_class_is_abstract(context):
     lightconer = _between(BracketingLightconer)
     with pytest.raises(NotImplementedError):
         lightconer.start(context)
+
+
+# ------------------------------------------------------------------------------
+# Angular lightcones
+# ------------------------------------------------------------------------------
+def _ring(n: int, latitude: float = 0.2) -> dict:
+    return {
+        "latitude": np.full(n, latitude),
+        "longitude": np.arange(n) * 2 * np.pi / n,
+    }
+
+
+def test_angular_validation():
+    distances = np.array([100.0]) * un.Mpc
+    lon = np.linspace(0, 1, 6)
+    with pytest.raises(ValueError, match="longitude must be 1-dimensional"):
+        AngularLightconer(longitude=lon[None], latitude=lon, lc_distances=distances)
+    with pytest.raises(ValueError, match="longitude must be in the range"):
+        AngularLightconer(longitude=lon + 7, latitude=lon, lc_distances=distances)
+    with pytest.raises(ValueError, match="must have the same shape"):
+        AngularLightconer(longitude=lon, latitude=lon[:3], lc_distances=distances)
+    with pytest.raises(ValueError, match="cannot be split"):
+        AngularLightconer(
+            longitude=lon, latitude=lon, n_subsamples=4, lc_distances=distances
+        )
+
+
+def test_angular_uniform_field(context):
+    """A field that is uniform in each snapshot gives slices that are uniform."""
+    snapshots = [
+        Snapshot(z, {"density": np.full((N, N, N), _distance(z))}) for z in REDSHIFTS
+    ]
+    for kw in ({}, {"tile_first": True}, {"tile_first": False}, {"n_subsamples": 4}):
+        lightconer = _between(AngularLightconer, **_ring(16), **kw)
+        session = lightconer.start(context)
+        assert session.shape == (
+            16 // kw.get("n_subsamples", 1),
+            len(lightconer.lc_distances),
+        )
+        lightcone = build_lightcone(lightconer, snapshots, context, dtype=float)
+        np.testing.assert_allclose(
+            lightcone["density"],
+            np.broadcast_to(lightconer.lc_distances.value, session.shape),
+            rtol=1e-10,
+        )
+
+
+@pytest.mark.parametrize("order", [0, 1, 3])
+def test_angular_both_ways_agree(context, order):
+    """Sampling the boxes first, or interpolating them first, gives the same."""
+    rng = np.random.default_rng(4)
+    fields = ("density", "z_reion", "velocity_x", "velocity_y", "velocity_z")
+    snapshots = []
+    for z in REDSHIFTS:
+        boxes = {f: rng.normal(size=(N, N, N)) for f in fields}
+        # "Not yet reionized" cells, more of them at higher redshift.
+        boxes["z_reion"] = np.where(
+            rng.uniform(size=(N, N, N)) < z / 10, -1.0, rng.uniform(6, 12, (N, N, N))
+        )
+        snapshots.append(Snapshot(z, boxes))
+
+    kw = {
+        **_ring(24),
+        "interpolation_order": order,
+        "origin": np.full(3, N / 2) * un.pixel,
+        "quantities": ("density", "z_reion", "los_velocity"),
+    }
+    first = build_lightcone(
+        _between(AngularLightconer, tile_first=True, **kw), snapshots, context, float
+    )
+    second = build_lightcone(
+        _between(AngularLightconer, tile_first=False, **kw), snapshots, context, float
+    )
+    for quantity in kw["quantities"]:
+        assert np.any(first[quantity] != 0)
+        np.testing.assert_allclose(
+            first[quantity], second[quantity], rtol=0, atol=1e-10, err_msg=quantity
+        )
+
+
+def test_angular_subsamples_average(context):
+    """A pixel with sub-samples is the mean of the field over its directions."""
+    snapshots, _ = _snapshots(
+        fields=("density", "velocity_x", "velocity_y", "velocity_z")
+    )
+    rng = np.random.default_rng(2)
+    directions = {
+        "latitude": rng.uniform(-1, 1, 4 * 10),
+        "longitude": rng.uniform(0, 2 * np.pi, 4 * 10),
+    }
+    kw = {"quantities": ("density", "los_velocity"), **directions}
+    plain = build_lightcone(
+        _between(AngularLightconer, **kw), snapshots, context, float
+    )
+    averaged = build_lightcone(
+        _between(AngularLightconer, n_subsamples=4, **kw), snapshots, context, float
+    )
+    for quantity, values in plain.items():
+        assert averaged[quantity].shape == (10, values.shape[-1])
+        np.testing.assert_allclose(
+            averaged[quantity],
+            values.reshape(4, 10, -1).mean(axis=0),
+            rtol=1e-10,
+            err_msg=quantity,
+        )
+
+
+def test_like_rectilinear(context):
+    """A patch of sky that spans the box at one redshift, with a pixel per cell."""
+    angular = AngularLightconer.like_rectilinear(
+        n_cells=N,
+        cell_size=CELL,
+        match_at_z=6.9,
+        max_redshift=7.9,
+        quantities=("density",),
+    )
+    assert angular.n_pixels == N * N
+    assert angular.lc_redshifts[0] == pytest.approx(6.9, rel=1e-4)
+    np.testing.assert_allclose(np.diff(angular.lc_distances.to_value(un.Mpc)), 2.0)
+    # The patch spans the box at the distance of the first slice.
+    width = np.ptp(angular.longitude) * angular.lc_distances[0]
+    assert width.to_value(un.Mpc) == pytest.approx(N * 2.0)
+    # The observer is that far behind the box.
+    assert angular.origin[2].value == pytest.approx(-_distance(6.9) / 2)
+
+    snapshots, _ = _snapshots()
+    lightcone = build_lightcone(angular, snapshots, context, float)["density"]
+    assert lightcone.shape == (N * N, len(angular.lc_distances))
+    assert np.all(lightcone > 0)
+
+
+def test_healpix():
+    lightconer = AngularLightconer.healpix(
+        2, subsample_level=1, lc_distances=np.array([100.0, 101.0]) * un.Mpc
+    )
+    assert lightconer.longitude.size == 4 * 48
+    assert lightconer.n_pixels == 48
+    assert lightconer.n_subsamples == 4
+    between = AngularLightconer.healpix(
+        2, min_redshift=7.0, max_redshift=7.1, resolution=CELL
+    )
+    assert between.n_pixels == 48
+    assert between.lc_redshifts[0] == pytest.approx(7.0, rel=1e-4)

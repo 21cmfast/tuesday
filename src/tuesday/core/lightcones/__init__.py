@@ -2,6 +2,7 @@
 
 __all__ = [
     "CELLS_PER_SAMPLE",
+    "AngularLightconer",
     "BracketingLightconer",
     "BracketingSession",
     "Chunk",
@@ -35,6 +36,7 @@ from .healpix import (
     subsample_level_for_cell_size,
 )
 from .lightconers import (
+    AngularLightconer,
     BracketingLightconer,
     BracketingSession,
     Chunk,
