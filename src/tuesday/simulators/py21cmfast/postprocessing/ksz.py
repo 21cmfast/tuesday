@@ -38,7 +38,7 @@ def calculate_ksz(
     *,
     lightconer: AngularLightconer | None = None,
     parallel_approx: bool = False,
-    rotation: bool = False,
+    rotation: bool | None = None,
     random_seed: int | None = None,
     n_bins: int = 30,
     z_helium_reionization: float = 3.0,
@@ -50,6 +50,10 @@ def calculate_ksz(
     run, which has radiation and massive neutrinos, so it is about 0.3% lower than
     that of :func:`py21cmfast.compute_tau`, which has matter and a cosmological
     constant only.
+
+    Angular lightcones pass through the same structures of the box more than once if
+    their ionized part is longer than the box, which overestimates the power on large
+    scales and cannot be corrected here; a warning is emitted in that case.
 
     Parameters
     ----------
@@ -69,12 +73,16 @@ def calculate_ksz(
         of ray tracing through the periodic box. See
         :func:`~tuesday.core.postprocessing.ksz.ksz_map_rectilinear`.
     rotation : bool, optional
-        Only for rectilinear lightcones: randomly shift the box every ``HII_DIM``
-        slices. Not recommended; see
+        Only for rectilinear lightcones: shift the box by a random transverse offset
+        every time the line of sight crosses it, so that the same structures are not
+        seen more than once. By default (None), True for rectilinear lightcones and
+        False for angular ones, which cannot be shifted. Without it, the power on large
+        scales is overestimated when the ionized part of the lightcone is longer
+        than the box; see
         :func:`~tuesday.core.postprocessing.ksz.ksz_map_rectilinear`.
     random_seed : int, optional
         Seed of the random shifts used when ``rotation`` is True. By default, the
-        random seed of the lightcone.
+        random seed of the lightcone, so that the map is reproducible.
     n_bins : int, optional
         Number of logarithmic multipole bins of the angular power spectrum.
     z_helium_reionization : float, optional
@@ -92,7 +100,7 @@ def calculate_ksz(
         If a required quantity is missing from the lightcone; or, for an angular
         lightcone, if ``lightconer`` does not match the lightcone, if its pixels do
         not form a regular flat-sky grid, or if ``parallel_approx`` or ``rotation``
-        is set.
+        is True.
     TypeError
         If the lightcone is angular and ``lightconer`` is not an
         :class:`~py21cmfast.AngularLightconer`.
@@ -118,7 +126,7 @@ def calculate_ksz(
             redshifts,
             lightcone.simulation_options.cell_size,
             parallel_approx=parallel_approx,
-            rotation=rotation,
+            rotation=True if rotation is None else rotation,
             random_seed=lightcone.random_seed if random_seed is None else random_seed,
             **common,
         )
@@ -140,6 +148,7 @@ def calculate_ksz(
         redshifts,
         np.asarray(lightconer.latitude) * un.rad,
         np.asarray(lightconer.longitude) * un.rad,
+        box_length=lightcone.simulation_options.BOX_LEN * un.Mpc,
         **common,
     )
 

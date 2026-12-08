@@ -23,6 +23,16 @@ its pixels must form a regular grid in latitude and longitude, small enough for 
 flat-sky approximation. Both return a :class:`KSZResult`, with the map, the mean
 optical depth and the angular power spectrum of the map.
 
+When the ionized part of the lightcone is longer than the simulation box, lines of
+sight pass through the same structures of the periodic box more than once. Along rays
+close to the box axis, the repeated velocities add up coherently, which overestimates
+the kSZ power on large scales (by a factor of 3-5 at :math:`\ell < 2000` for a 300 Mpc
+box covering z=5-15, with ray tracing) and imprints radial streaks on the map. By
+default, :func:`ksz_map_rectilinear` therefore shifts the box randomly at every
+crossing (``rotation=True``), and warns when the box repeats without such shifts.
+Angular lightcones cannot be corrected this way; :func:`ksz_map_angular` warns when
+the box repeats if it is given the box length.
+
 These functions work on plain arrays and do not depend on any simulation code; see
 :mod:`tuesday.simulators.py21cmfast.postprocessing` for a wrapper that reads
 21cmFAST lightcones.
@@ -46,6 +56,12 @@ _C_CGS = const.c.cgs.value
 # Slices whose mean ionized fraction is below this do not count as "ionized" when
 # checking whether parallel rays see the same structures more than once.
 _IONIZED_SLICE_THRESHOLD = 0.01
+
+# Start of the warning emitted when lines of sight cross the box more than once.
+_BOX_REPEATS_WARNING = (
+    "The lines of sight of the lightcone pass through the same structures of the "
+    "simulation box more than once"
+)
 
 # Relative tolerance on the spacing of an angular pixel grid to count as regular.
 _GRID_RTOL = 1e-6
@@ -98,7 +114,7 @@ def ksz_map_rectilinear(
     cosmo: FLRW,
     *,
     parallel_approx: bool = False,
-    rotation: bool = False,
+    rotation: bool = True,
     random_seed: int | None = None,
     n_bins: int = 30,
     helium_mass_fraction: float = 0.24,
@@ -128,18 +144,23 @@ def ksz_map_rectilinear(
         If False (default), slices are re-sampled so that each map pixel subtends the
         same angle at all distances (ray tracing through the periodic box). If True,
         use the parallel-ray approximation, i.e. every slice is projected with the
-        same transverse comoving size. Since the box is periodic, parallel rays pass
-        through the same structures every box length along the line of sight, and
-        their velocities add coherently. This strongly overestimates the power when
-        the ionized part of the lightcone is longer than the box (by a factor of
-        ~2.6 at :math:`\ell=3000` for a 500 Mpc box covering z=5-15), and a warning
-        is emitted in that case. Ray tracing removes most of this repetition.
+        same transverse comoving size, which misplaces the small-scale power of
+        distant slices (by about a factor of 2 at :math:`\ell > 3000` for a lightcone
+        covering z=5-15).
     rotation : bool, optional
-        If True, randomly shift the transverse position of the box every ``n``
-        slices, to avoid repeating the same structures along the line of sight. This
-        introduces discontinuities in the lightcone and is not recommended.
+        If True (default), shift the box by a random transverse offset every time the
+        line of sight crosses it, i.e. every ``n * cell_size`` along the lightcone,
+        so that the same structures are not seen more than once. Without it, the
+        velocities of the repeated structures add up coherently along rays close to
+        the box axis, which overestimates the power on large scales whenever the
+        ionized part of the lightcone is longer than the box (by a factor of 3-5 at
+        :math:`\ell < 2000` for a 300 Mpc box covering z=5-15, even with ray
+        tracing), and a warning is emitted in that case. The shifts make the
+        lightcone discontinuous at each box crossing, and remove correlations on
+        scales larger than the box along the line of sight.
     random_seed : int, optional
-        Seed for the random shifts used when ``rotation`` is True.
+        Seed of the random shifts used when ``rotation`` is True. If None (default),
+        the shifts, and so the map, change from call to call.
     n_bins : int, optional
         Number of logarithmic multipole bins of the angular power spectrum.
     helium_mass_fraction : float, optional
@@ -172,8 +193,14 @@ def ksz_map_rectilinear(
 
     distances = cosmo.comoving_distance(redshifts).to_value(un.Mpc)
     cell_mpc = cell_size.to_value(un.Mpc)
-    if parallel_approx and not rotation:
-        _warn_if_box_repeats(neutral_fraction, distances, n * cell_mpc)
+    box_len = n * cell_mpc
+    if not rotation:
+        _warn_if_box_repeats(
+            neutral_fraction,
+            distances,
+            box_len,
+            advice="Use rotation=True (the default).",
+        )
 
     remap = None
     if rotation or not parallel_approx:
@@ -183,8 +210,8 @@ def ksz_map_rectilinear(
             _remap_slices(
                 field,
                 scale=distances / distances[0],
+                crossing=_box_crossings(distances, box_len) if rotation else None,
                 ray_trace=not parallel_approx,
-                rotation=rotation,
                 rng=rng,
             )
 
@@ -216,6 +243,7 @@ def ksz_map_angular(
     longitude: un.Quantity,
     cosmo: FLRW,
     *,
+    box_length: un.Quantity | None = None,
     n_bins: int = 30,
     helium_mass_fraction: float = 0.24,
     z_helium_reionization: float = 3.0,
@@ -240,6 +268,12 @@ def ksz_map_angular(
     cosmo : FLRW
         The cosmology of the simulation. It must have a baryon density ``Ob0`` and a
         CMB temperature ``Tcmb0``.
+    box_length : un.Quantity, optional
+        Comoving side length of the periodic simulation box that the lightcone was
+        made from. If given, a warning is emitted when the ionized part of the
+        lightcone is longer than the box, so that its lines of sight pass through
+        the same structures more than once, which overestimates the power on large
+        scales (see :func:`ksz_map_rectilinear`).
     n_bins : int, optional
         Number of logarithmic multipole bins of the angular power spectrum.
     helium_mass_fraction : float, optional
@@ -265,6 +299,17 @@ def ksz_map_angular(
     pixel_order, n_side, pixel_size = _angular_grid(
         latitude, longitude, density.shape[0]
     )
+    if box_length is not None:
+        validate(box_length, "length")
+        _warn_if_box_repeats(
+            neutral_fraction,
+            cosmo.comoving_distance(redshifts).to_value(un.Mpc),
+            box_length.to_value(un.Mpc),
+            advice=(
+                "Use a larger box (at least as long as the ionized part of the "
+                "lightcone), or a rectilinear lightcone with rotation=True."
+            ),
+        )
     delta_t, tau_e = _integrate_los(
         density,
         neutral_fraction,
@@ -462,22 +507,31 @@ def _angular_grid(
 
 
 def _warn_if_box_repeats(
-    neutral_fraction: np.ndarray, distances: np.ndarray, box_len: float
+    neutral_fraction: np.ndarray, distances: np.ndarray, box_len: float, *, advice: str
 ) -> None:
-    """Warn if parallel rays cross the periodic box more than once while ionized."""
-    ionized_fraction = 1.0 - neutral_fraction.mean(axis=(0, 1))
+    """Warn if the ionized part of the lightcone is longer than the periodic box."""
+    transverse_axes = tuple(range(neutral_fraction.ndim - 1))
+    ionized_fraction = 1.0 - neutral_fraction.mean(axis=transverse_axes)
     ionized = np.nonzero(ionized_fraction > _IONIZED_SLICE_THRESHOLD)[0]
     if ionized.size == 0:
         return
     length = distances[ionized[-1]] - distances[ionized[0]]
     if length > box_len:
         warnings.warn(
-            f"With parallel_approx=True, the {length:.0f} Mpc ionized part of the "
-            f"lightcone passes through the same structures of the {box_len:.0f} Mpc "
-            "box more than once, which overestimates the kSZ power. Use "
-            "parallel_approx=False (ray tracing) instead.",
+            f"{_BOX_REPEATS_WARNING}: its {length:.0f} Mpc ionized part is longer "
+            f"than the {box_len:.0f} Mpc box, so the velocities of the repeated "
+            "structures add up coherently, which overestimates the kSZ power on "
+            f"large scales. {advice}",
             stacklevel=3,
         )
+
+
+def _box_crossings(distances: np.ndarray, box_len: float) -> np.ndarray:
+    """Count the box lengths between the near end of the lightcone and each slice."""
+    # Counting from half a slice early puts slices that are a whole number of box
+    # lengths away in the next box, despite rounding errors in the distances.
+    half_slice = 0.5 * np.median(np.diff(distances))
+    return np.floor((distances - distances[0] + half_slice) / box_len).astype(int)
 
 
 def _electron_density_today(
@@ -529,17 +583,18 @@ def _remap_slices(
     field: np.ndarray,
     *,
     scale: np.ndarray,
+    crossing: np.ndarray | None,
     ray_trace: bool,
-    rotation: bool,
     rng: np.random.Generator,
 ) -> None:
     """Remap the transverse pixels of each lightcone slice, in place.
 
     With ``ray_trace``, slice ``k`` is re-sampled (periodically) so that the map has
     the angular size of the near face of the lightcone; ``scale[k]`` is the ratio of
-    the comoving distance of slice ``k`` to that of the first slice. With
-    ``rotation``, slices are shifted by a random transverse offset that changes
-    every ``n`` slices, where ``n`` is the transverse size of the box.
+    the comoving distance of slice ``k`` to that of the first slice. If ``crossing``
+    is given, slices are shifted by a random transverse offset (in whole cells) that
+    changes whenever ``crossing[k]``, the number of box lengths from the near end of
+    the lightcone, changes.
     """
     n = field.shape[0]
     centred = np.arange(-n / 2, n / 2)
@@ -552,8 +607,8 @@ def _remap_slices(
                 .take(idx, axis=0, mode="wrap")
                 .take(idx, axis=1, mode="wrap")
             )
-        if rotation:
-            if k % n == 0:
+        if crossing is not None:
+            if k == 0 or crossing[k] != crossing[k - 1]:
                 shift = tuple(-rng.integers(0, n, size=2))
             field[..., k] = np.roll(field[..., k], shift, axis=(0, 1))
 

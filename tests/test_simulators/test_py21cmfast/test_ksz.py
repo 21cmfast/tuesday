@@ -20,9 +20,13 @@ VELOCITY_SCALE = 1e-15
 # about 0.3% (and compute_tau integrates to a relative tolerance of 1e-3).
 TAU_RTOL = 5e-3
 
-# Parallel rays through the 80-slice test lightcones cross the 32-cell box more than
-# once, which is warned about; tests that do it on purpose ignore the warning.
-IGNORE_PARALLEL_WARNING = pytest.mark.filterwarnings("ignore:With parallel_approx=True")
+# The 80-slice test lightcones cross the 32-cell box more than once, which is warned
+# about for angular lightcones and rectilinear ones without rotation; tests that do
+# it on purpose ignore the warning.
+IGNORE_REPEAT_WARNING = pytest.mark.filterwarnings(
+    "ignore:The lines of sight of the lightcone pass through"
+)
+REPEAT_WARNING = "same structures of the simulation box more than once"
 
 
 @pytest.fixture(scope="module")
@@ -85,6 +89,7 @@ def test_rectilinear_uses_peculiar_velocities_and_run_parameters(random_lightcon
         random_lightcone.simulation_options.cell_size,
         random_lightcone.cosmo_params.cosmo,
         helium_mass_fraction=random_lightcone.cosmo_params.Y_He,
+        random_seed=random_lightcone.random_seed,
     )
     result = calculate_ksz(random_lightcone)
 
@@ -94,7 +99,7 @@ def test_rectilinear_uses_peculiar_velocities_and_run_parameters(random_lightcon
 
 def test_rotation_seed_defaults_to_that_of_the_lightcone(random_lightcone):
     seed = random_lightcone.random_seed
-    default = calculate_ksz(random_lightcone, rotation=True)
+    default = calculate_ksz(random_lightcone)
     same = calculate_ksz(random_lightcone, rotation=True, random_seed=seed)
     other = calculate_ksz(random_lightcone, rotation=True, random_seed=seed + 1)
 
@@ -125,14 +130,14 @@ def test_ionized_lightcone_tau_matches_compute_tau(ksz_inputs):
     assert result.tau_e == pytest.approx(tau_full, rel=TAU_RTOL)
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
 def test_receding_gas_gives_decrement(ksz_inputs):
     """A positive z-velocity in a rectilinear lightcone points away from us."""
     n = ksz_inputs.simulation_options.HII_DIM
     v_away = np.random.default_rng(3).normal(scale=VELOCITY_SCALE, size=(n, n, 1))
     lc = _make_lightcone(ksz_inputs, velocity=v_away, velocity_key="velocity_z")
 
-    result = calculate_ksz(lc, parallel_approx=True)
+    result = calculate_ksz(lc, parallel_approx=True, rotation=False)
 
     expected = (v_away[..., 0] - v_away.mean()).ravel()
     temperature = result.temperature.to_value(un.K).ravel()
@@ -197,12 +202,12 @@ def _to_angular(
     return angular, lightconer
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
 def test_angular_matches_parallel_rectilinear(random_lightcone):
     """On the same pixels, an angular lightcone is a parallel-ray projection."""
     angular, lightconer = _to_angular(random_lightcone)
 
-    expected = calculate_ksz(random_lightcone, parallel_approx=True)
+    expected = calculate_ksz(random_lightcone, parallel_approx=True, rotation=False)
     result = calculate_ksz(angular, lightconer=lightconer)
 
     np.testing.assert_allclose(
@@ -215,6 +220,7 @@ def test_angular_matches_parallel_rectilinear(random_lightcone):
     np.testing.assert_allclose(result.power, expected.power, rtol=1e-8)
 
 
+@IGNORE_REPEAT_WARNING
 def test_angular_gas_moving_towards_observer_gives_increment(ksz_inputs):
     n = ksz_inputs.simulation_options.HII_DIM
     v_towards = np.random.default_rng(4).normal(scale=VELOCITY_SCALE, size=(n, n, 1))
@@ -231,6 +237,12 @@ def test_angular_gas_moving_towards_observer_gives_increment(ksz_inputs):
     expected = (v_towards[..., 0] - v_towards.mean()).ravel()
     temperature = result.temperature.to_value(un.K).ravel()
     assert np.corrcoef(temperature, expected)[0, 1] > 0.999
+
+
+def test_angular_warns_when_box_repeats(random_lightcone):
+    angular, lightconer = _to_angular(random_lightcone)
+    with pytest.warns(UserWarning, match=f"{REPEAT_WARNING}.*larger box"):
+        calculate_ksz(angular, lightconer=lightconer)
 
 
 def test_angular_requires_lightconer(random_lightcone):

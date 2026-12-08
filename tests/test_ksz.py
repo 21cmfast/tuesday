@@ -17,6 +17,8 @@ from tuesday.core.postprocessing import (
 )
 from tuesday.core.postprocessing.ksz import (
     _angular_power_spectrum,
+    _box_crossings,
+    _remap_slices,
     _tau_fully_ionized,
 )
 
@@ -29,10 +31,12 @@ CELL = 10 * un.Mpc
 RANDOM_ZMIN = 0.5
 VELOCITY_SCALE = 30 * un.km / un.s
 
-# Parallel rays through the 80-slice test lightcones cross the 16-cell box more than
-# once, which ksz_map_rectilinear warns about; tests that do it on purpose ignore it.
-IGNORE_PARALLEL_WARNING = pytest.mark.filterwarnings("ignore:With parallel_approx=True")
-PARALLEL_WARNING = "more than once"
+# The 80-slice test lightcones cross the 16-cell box 5 times, which is warned about
+# without rotation; tests that do it on purpose ignore the warning.
+IGNORE_REPEAT_WARNING = pytest.mark.filterwarnings(
+    "ignore:The lines of sight of the lightcone pass through"
+)
+REPEAT_WARNING = "same structures of the simulation box more than once"
 
 
 def _redshifts(zmin: float) -> np.ndarray:
@@ -57,6 +61,8 @@ def _fields(
 
 
 def _rectilinear(fields: tuple, zmin: float = 7.0, **kwargs) -> KSZResult:
+    # A fixed seed makes the default random shifts of the box reproducible.
+    kwargs.setdefault("random_seed", 0)
     return ksz_map_rectilinear(*fields, _redshifts(zmin), CELL, COSMO, **kwargs)
 
 
@@ -139,30 +145,66 @@ def test_ionized_lightcone_increases_tau():
     assert ionized.tau_e > neutral.tau_e
 
 
-def test_defaults_are_ray_traced_without_rotation(random_fields):
+def test_defaults_are_ray_traced_with_rotation(random_fields):
     default = _random(random_fields)
-    explicit = _random(random_fields, parallel_approx=False, rotation=False)
+    explicit = _random(random_fields, parallel_approx=False, rotation=True)
     np.testing.assert_array_equal(default.temperature, explicit.temperature)
 
 
-@IGNORE_PARALLEL_WARNING
-def test_ray_tracing_removes_box_repetition():
-    """Parallel rays through a repeating box add up coherently; ray tracing does not.
-
-    The velocity field repeats every N_SIDE slices (5 times over the lightcone).
-    """
+def _repeating_box_fields() -> tuple[np.ndarray, np.ndarray, un.Quantity]:
+    """A velocity field that repeats every N_SIDE slices (5 times)."""
     rng = np.random.default_rng(7)
     box = rng.normal(size=(N_SIDE, N_SIDE, N_SIDE))
     velocity = np.concatenate([box] * (N_SLICES // N_SIDE), axis=-1)
-    fields = _fields(velocity=velocity * VELOCITY_SCALE)
+    return _fields(velocity=velocity * VELOCITY_SCALE)
 
-    parallel = _rectilinear(fields, zmin=0.1, parallel_approx=True)
-    traced = _rectilinear(fields, zmin=0.1, parallel_approx=False)
+
+@IGNORE_REPEAT_WARNING
+def test_ray_tracing_reduces_box_repetition():
+    """Parallel rays through a repeating box add up coherently.
+
+    Close to the observer, rays diverge enough to cross different parts of the box.
+    """
+    fields = _repeating_box_fields()
+    parallel = _rectilinear(fields, zmin=0.1, parallel_approx=True, rotation=False)
+    traced = _rectilinear(fields, zmin=0.1, rotation=False)
 
     assert np.var(traced.temperature) < 0.6 * np.var(parallel.temperature)
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
+def test_rotation_removes_box_repetition():
+    """Far from the observer, ray tracing alone barely changes the rays."""
+    fields = _repeating_box_fields()
+    traced = _rectilinear(fields, rotation=False)
+    rotated = _rectilinear(fields, rotation=True)
+
+    assert np.var(rotated.temperature) < 0.5 * np.var(traced.temperature)
+
+
+@pytest.mark.parametrize("zmin", [0.1, 7.0])
+def test_rotation_shifts_the_box_at_every_crossing(zmin):
+    """The random shift is the same within a box crossing, and changes between them."""
+    distances = COSMO.comoving_distance(_redshifts(zmin)).to_value(un.Mpc)
+    crossing = _box_crossings(distances, N_SIDE * CELL.to_value(un.Mpc))
+    np.testing.assert_array_equal(crossing, np.arange(N_SLICES) // N_SIDE)
+
+    pattern = np.random.default_rng(8).normal(size=(N_SIDE, N_SIDE, 1))
+    field = np.repeat(pattern, N_SLICES, axis=-1)
+    _remap_slices(
+        field,
+        scale=np.ones(N_SLICES),
+        crossing=crossing,
+        ray_trace=False,
+        rng=np.random.default_rng(0),
+    )
+
+    first_slices = field[..., ::N_SIDE]
+    np.testing.assert_array_equal(field, np.repeat(first_slices, N_SIDE, axis=-1))
+    assert len({s.tobytes() for s in np.moveaxis(first_slices, -1, 0)}) > 1
+
+
+@IGNORE_REPEAT_WARNING
 def test_parallel_map_traces_transverse_velocity():
     """With uniform gas and a LoS-constant velocity, the map follows the velocity."""
     rng = np.random.default_rng(3)
@@ -202,7 +244,7 @@ def test_velocity_units_are_converted(random_fields):
     )
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
 @pytest.mark.parametrize(
     ("parallel_approx", "rotation"),
     [(False, True), (False, False), (True, True), (True, False)],
@@ -224,7 +266,7 @@ def test_output_shapes(random_fields, parallel_approx, rotation):
     )
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
 def test_ray_tracing_and_rotation_change_the_map(random_fields):
     plain = _random(random_fields, parallel_approx=True, rotation=False)
     traced = _random(random_fields, parallel_approx=False, rotation=False)
@@ -246,26 +288,32 @@ def test_rotation_is_reproducible(random_fields):
     assert not np.allclose(first.temperature, other.temperature)
 
 
-def test_parallel_rays_warn_when_box_repeats(random_fields):
-    with pytest.warns(UserWarning, match=PARALLEL_WARNING):
-        _random(random_fields, parallel_approx=True)
+@pytest.mark.parametrize("parallel_approx", [False, True])
+def test_warns_when_box_repeats_without_rotation(random_fields, parallel_approx):
+    with pytest.warns(UserWarning, match=f"{REPEAT_WARNING}.*rotation=True"):
+        _random(random_fields, parallel_approx=parallel_approx, rotation=False)
 
 
-def test_no_parallel_warning_when_box_does_not_repeat(random_fields):
+def test_no_repeat_warning_when_box_does_not_repeat(random_fields):
     # Ionized only over the first N_SIDE // 2 slices, i.e. less than one box length.
     partly_ionized = np.where(np.arange(N_SLICES) < N_SIDE // 2, 0.0, 1.0)
+    no_rotation = {"rotation": False}
     calls = [
         (random_fields, {}),
-        (random_fields, {"parallel_approx": True, "rotation": True}),
-        (_fields(neutral_fraction=1.0), {"parallel_approx": True}),
-        (_fields(neutral_fraction=partly_ionized), {"parallel_approx": True}),
+        (random_fields, {"parallel_approx": True}),
+        (_fields(neutral_fraction=1.0), no_rotation),
+        (_fields(neutral_fraction=partly_ionized), no_rotation),
+        (
+            _fields(neutral_fraction=partly_ionized),
+            {**no_rotation, "parallel_approx": True},
+        ),
     ]
     with warnings.catch_warnings(record=True) as record:
         warnings.simplefilter("always")
         for fields, kwargs in calls:
             _random(fields, **kwargs)
 
-    assert not [w for w in record if PARALLEL_WARNING in str(w.message)]
+    assert not [w for w in record if REPEAT_WARNING in str(w.message)]
 
 
 def _to_angular(
@@ -294,17 +342,21 @@ def _to_angular(
     )
 
 
-def _angular(fields, latitude, longitude, zmin: float = RANDOM_ZMIN) -> KSZResult:
-    return ksz_map_angular(*fields, _redshifts(zmin), latitude, longitude, COSMO)
+def _angular(
+    fields, latitude, longitude, zmin: float = RANDOM_ZMIN, **kwargs
+) -> KSZResult:
+    return ksz_map_angular(
+        *fields, _redshifts(zmin), latitude, longitude, COSMO, **kwargs
+    )
 
 
-@IGNORE_PARALLEL_WARNING
+@IGNORE_REPEAT_WARNING
 @pytest.mark.parametrize("unit", [un.rad, un.deg])
 def test_angular_matches_parallel_rectilinear(random_fields, unit):
     """On the same pixels, an angular lightcone is a parallel-ray projection."""
     fields, latitude, longitude = _to_angular(random_fields)
 
-    expected = _random(random_fields, parallel_approx=True)
+    expected = _random(random_fields, parallel_approx=True, rotation=False)
     result = _angular(fields, latitude.to(unit), longitude.to(unit))
 
     np.testing.assert_allclose(
@@ -336,6 +388,28 @@ def test_angular_gas_moving_towards_observer_gives_increment():
     expected = (v_towards[..., 0] - v_towards.mean()).ravel()
     temperature = result.temperature.to_value(un.K).ravel()
     assert np.corrcoef(temperature, expected)[0, 1] > 0.999
+
+
+def test_angular_warns_when_box_repeats(random_fields):
+    fields, latitude, longitude = _to_angular(random_fields)
+    box = N_SIDE * CELL
+    with pytest.warns(UserWarning, match=f"{REPEAT_WARNING}.*larger box"):
+        repeated = _angular(fields, latitude, longitude, box_length=box)
+
+    # The box length only changes whether there is a warning.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        unknown = _angular(fields, latitude, longitude)
+        large = _angular(fields, latitude, longitude, box_length=N_SLICES * box)
+    assert not [w for w in record if REPEAT_WARNING in str(w.message)]
+    np.testing.assert_array_equal(repeated.temperature, unknown.temperature)
+    np.testing.assert_array_equal(large.temperature, unknown.temperature)
+
+
+def test_angular_box_length_must_be_a_length(random_fields):
+    fields, latitude, longitude = _to_angular(random_fields)
+    with pytest.raises(ValueError, match="Expected unit length"):
+        _angular(fields, latitude, longitude, box_length=1.0 * un.s)
 
 
 def _scattered(latitude, longitude):
