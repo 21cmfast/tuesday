@@ -83,11 +83,21 @@ class CIICoeval:
         return self.inputs.cosmo_params
 
 
-def _cic_grid(positions: np.ndarray, weights: np.ndarray, n_cells: int) -> np.ndarray:
+#: Number of points assigned at a time by :func:`_cic_grid`.
+_CIC_CHUNK = 1 << 22
+
+
+def _cic_grid(
+    positions: np.ndarray,
+    weights: np.ndarray,
+    n_cells: int,
+    out: np.ndarray | None = None,
+) -> np.ndarray:
     """Assign weights to a periodic cubic grid with cloud-in-cell interpolation.
 
     Follows the convention of 21cmFAST (``map_mass.c``), in which cell ``i`` is
-    centred at position ``i``.
+    centred at position ``i``. The points are assigned in chunks, so the memory used
+    besides the grid does not grow with the number of points.
 
     Parameters
     ----------
@@ -97,23 +107,38 @@ def _cic_grid(positions: np.ndarray, weights: np.ndarray, n_cells: int) -> np.nd
         Weight of each position.
     n_cells : int
         Number of cells along each side of the grid.
+    out : np.ndarray, optional
+        A C-contiguous float64 grid of shape ``(n_cells, n_cells, n_cells)`` to which
+        the weights are added. If None, a new grid of zeros.
 
     Returns
     -------
     np.ndarray
         The grid of shape ``(n_cells, n_cells, n_cells)``, holding the sum of the
-        weights assigned to each cell.
+        weights assigned to each cell (``out`` if given).
     """
-    lower = np.floor(positions).astype(int)
-    frac = positions - lower
-    grid = np.zeros(n_cells**3)
-    for corner in np.ndindex(2, 2, 2):
-        offset = np.array(corner)
-        index = (lower + offset) % n_cells
-        flat = (index[:, 0] * n_cells + index[:, 1]) * n_cells + index[:, 2]
-        share = np.prod(np.where(offset, frac, 1 - frac), axis=1)
-        grid += np.bincount(flat, weights=weights * share, minlength=n_cells**3)
-    return grid.reshape((n_cells,) * 3)
+    shape = (n_cells,) * 3
+    if out is None:
+        out = np.zeros(shape)
+    elif out.shape != shape or out.dtype != np.float64 or not out.flags.c_contiguous:
+        raise ValueError(
+            f"out must be a C-contiguous float64 array of shape {shape}, not "
+            f"{out.dtype} of shape {out.shape}."
+        )
+    flat_grid = out.reshape(-1)
+    for start in range(0, len(weights), _CIC_CHUNK):
+        chunk = slice(start, start + _CIC_CHUNK)
+        chunk_positions = np.asarray(positions[chunk], dtype=np.float64)
+        chunk_weights = np.asarray(weights[chunk], dtype=np.float64)
+        lower = np.floor(chunk_positions).astype(np.int64)
+        frac = chunk_positions - lower
+        for corner in np.ndindex(2, 2, 2):
+            offset = np.array(corner)
+            index = (lower + offset) % n_cells
+            flat = (index[:, 0] * n_cells + index[:, 1]) * n_cells + index[:, 2]
+            share = np.prod(np.where(offset, frac, 1 - frac), axis=1)
+            np.add.at(flat_grid, flat, chunk_weights * share)
+    return out
 
 
 def _run_cache(
@@ -293,19 +318,22 @@ def gen_coeval(
     # Halo coordinates are in Mpc. Only the first n_halos entries are real halos,
     # matching the output of calculate_cii.
     positions = perturbed.get("halo_coords")[: perturbed.n_halos] / cell_size
-    cii_intensity = _cic_grid(positions, intensity, resolution)
+    cii_intensity = None
     if include_unresolved:
         # The averages use the fixed default seed, not ``rng``: they do not depend on
         # the order in which the node redshifts are computed, and the scatter of the
-        # sampled halos does not depend on this option.
-        cii_intensity += grid_unresolved_halos(
+        # sampled halos does not depend on this option. The sampled halos are then
+        # added to the same grid.
+        cii_intensity = grid_unresolved_halos(
             initial_conditions,
             z,
             models=[model],
             inputs=inputs,
+            keys=[model],
             # The turnover masses of the integrals come from the same boxes.
             **previous,
         )[model]
+    cii_intensity = _cic_grid(positions, intensity, resolution, out=cii_intensity)
 
     emissivity_fields = _cached_path(run, "EmissivityFields", z)
     return CIICoeval(
