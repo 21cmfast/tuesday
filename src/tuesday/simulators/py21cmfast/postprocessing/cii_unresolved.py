@@ -69,6 +69,13 @@ integrals at 1e9 Msun, 5 times at 1e8 Msun and 20 times at 3e6 Msun. By default 
 SFR of the halos is rescaled to the mean of the integrals, so that it matches the
 ``EmissivityFields``; ``stellar_fraction="halos"`` gives the true mean.
 
+The cell totals are interpolated, moved and gridded a slab of planes of Lagrangian
+cells at a time, so that, besides the returned grids, only the density and, with
+minihalos or reionization feedback, the turnover masses (float32) of the cells are
+kept for the whole grid. :func:`py21cmfast.wrapper.cfuncs.convert_halo_properties`
+copies the four low-resolution feedback grids at every call, so the turnover masses
+are computed in a few large calls and the reference draws in a single call.
+
 Runs with ``PERTURB_ON_HIGH_RES``, non-cubic boxes, or without ``M_MIN_in_Mass`` and
 minihalos are not supported. (21cmFAST itself allows only the Sheth-Tormen and
 Press-Schechter mass functions for discrete halos, for which it does not rescale the
@@ -104,6 +111,16 @@ _M_MIN_INTEGRAL = 1e5
 
 #: Number of halos passed to one call of ``convert_halo_properties``.
 _HALOS_PER_CALL = 2_000_000
+
+#: Number of cells whose turnover masses are computed in one call of
+#: ``convert_halo_properties``. Each call copies the four low-resolution feedback
+#: grids, so the calls are made few and large.
+_CELLS_PER_CALL = 100_000_000
+
+#: Number of Lagrangian cells processed at a time: the cell totals, positions and
+#: cloud-in-cell of a slab of whole planes of about this many cells are computed
+#: together, so that no other array of the size of the grid is made.
+_CELLS_PER_SLAB = 1 << 22
 
 
 def _check_supported(inputs: p21c.InputParameters) -> None:
@@ -259,17 +276,21 @@ def cell_turnover_masses(
     Returns
     -------
     mturn_acg, mturn_mcg : np.ndarray
-        Turnover masses (Msun) of the atomic- and molecular-cooling galaxies, of the
-        low-resolution shape. ``mturn_mcg`` is zero without minihalos.
+        Turnover masses (Msun, float32 as 21cmFAST computes them) of the atomic-
+        and molecular-cooling galaxies, of the low-resolution shape. ``mturn_mcg``
+        is zero without minihalos.
     """
     inputs = initial_conditions.inputs if inputs is None else inputs
     so, ao = inputs.simulation_options, inputs.astro_options
     n = so.HII_DIM
     shape = (n, n, n)
-    zeros = np.zeros(shape, dtype=np.float32)
+    zeros = None
 
     def field(box, name: str, used: bool) -> np.ndarray:
+        nonlocal zeros
         if not used or box is None:
+            if zeros is None:
+                zeros = np.zeros(shape, dtype=np.float32)
             return zeros
         return np.asarray(box.get(name), dtype=np.float32).reshape(shape)
 
@@ -284,20 +305,21 @@ def cell_turnover_masses(
         "Gamma12_grid": field(previous_ionize_box, "ionisation_rate_G12", feedback),
         "z_re_grid": field(previous_ionize_box, "z_reion", feedback),
     }
-    # convert_halo_properties passes the memory of its arrays to C as it is laid
-    # out, so the coordinates must be C-contiguous.
-    centres = np.ascontiguousarray(
-        (np.indices(shape).reshape(3, -1).T + 0.5) * (so.BOX_LEN / n)
-    )
-    mturn_acg, mturn_mcg = np.empty(n**3), np.empty(n**3)
-    for start in range(0, n**3, _HALOS_PER_CALL):
-        cells = slice(start, start + _HALOS_PER_CALL)
-        n_cells = len(centres[cells])
+    # 21cmFAST returns float32 turnover masses.
+    mturn_acg = np.empty(n**3, dtype=np.float32)
+    mturn_mcg = np.empty(n**3, dtype=np.float32)
+    for start in range(0, n**3, _CELLS_PER_CALL):
+        cells = slice(start, min(start + _CELLS_PER_CALL, n**3))
+        n_cells = cells.stop - start
+        # The cell centres, C-contiguous: convert_halo_properties passes the memory
+        # of its arrays to C as it is laid out.
+        index = np.unravel_index(np.arange(start, cells.stop), shape)
+        centres = (np.stack(index, axis=-1) + 0.5) * (so.BOX_LEN / n)
         props = convert_halo_properties(
             redshift=redshift,
             inputs=inputs,
             halo_masses=np.full(n_cells, 1e10),
-            halo_coords=centres[cells],
+            halo_coords=centres,
             star_rng=np.zeros(n_cells),
             sfr_rng=np.zeros(n_cells),
             xray_rng=np.zeros(n_cells),
@@ -521,6 +543,9 @@ def mean_halo_properties(
     pairs = [None] if turnovers is None else list(turnovers)
     out = {key: np.zeros((len(masses), len(pairs))) for key in ("sfr", *models)}
     per_call = max(1, _HALOS_PER_CALL // n_draws)
+    if _has_turnover_feedback(inputs):
+        # Each call then copies four low-resolution grids: make a single call.
+        per_call = len(masses)
     for start in range(0, len(masses), per_call):
         chunk = masses[start : start + per_call]
         reference = _reference_draws(inputs, redshift, chunk, deviates)
@@ -622,6 +647,9 @@ def unresolved_cell_totals(
     spaced in its logarithm between its extremes, and the sums are interpolated
     linearly in the density and the logarithms of the turnover masses.
 
+    This returns one array of the size of the grid per quantity;
+    :func:`grid_unresolved_halos` computes the same totals a slab of cells at a time.
+
     Parameters
     ----------
     initial_conditions : py21cmfast.InitialConditions
@@ -677,120 +705,233 @@ def unresolved_cell_totals(
         If the run uses options that are not supported (see the module notes).
     """
     inputs = initial_conditions.inputs if inputs is None else inputs
-    _validate_models(inputs, models)
-    if mass_range is None:
-        m_min, m_max = unresolved_mass_range(inputs)
-    else:
-        _check_supported(inputs)
-        m_min, m_max = (float(m) for m in mass_range)
-        if not 0 < m_min < m_max:
-            raise ValueError(
-                f"mass_range must be (m_min, m_max) with 0 < m_min < m_max, not "
-                f"{mass_range}."
-            )
-    delta = initial_conditions.get("lowres_density").astype(float)
-    delta *= get_growth_factor(inputs=inputs, redshift=redshift)
-    if m_min >= m_max:
-        return {key: np.zeros_like(delta) for key in ("halo_mass", "sfr", *models)}
-
-    edges = np.linspace(np.log(m_min), np.log(m_max), n_bins + 1)
-    centres = np.exp(0.5 * (edges[1:] + edges[:-1]))
-    # The table range is widened slightly, as in add_integral_contribution.
-    deltas = np.linspace(delta.min() * 1.001, delta.max() * 1.001, n_delta)
-    counts = integrate_chmf_interval(
-        inputs=inputs,
-        redshift=redshift,
-        lnm_lower=edges[:-1],
-        lnm_upper=edges[1:],
-        cond_values=deltas,
-    )
-    options = {"n_draws": n_draws, "seed": seed, "stellar_fraction": stellar_fraction}
-    totals = {"halo_mass": np.interp(delta, deltas, counts @ centres)}
-    if not _has_turnover_feedback(inputs):
-        means = mean_halo_properties(inputs, redshift, centres, models, **options)
-        for key, values in means.items():
-            totals[key] = np.interp(delta, deltas, counts @ values)
-        return totals
-
-    turnovers = cell_turnover_masses(
+    tables = _CellTotals(
         initial_conditions,
         redshift,
-        inputs=inputs,
+        models,
+        inputs,
+        n_bins=n_bins,
+        n_delta=n_delta,
+        n_draws=n_draws,
+        seed=seed,
+        mass_range=mass_range,
+        stellar_fraction=stellar_fraction,
         previous_spin_temp=previous_spin_temp,
         previous_ionize_box=previous_ionize_box,
+        n_turnovers=n_turnovers,
     )
-    axes = [_TurnoverAxis(values, n_turnovers) for values in turnovers]
-    # The grid points around each cell; only those are computed.
-    corners = list(itertools.product(*(axis.corners() for axis in axes)))
-    codes = np.stack([ia * axes[1].size + im for (ia, _), (im, _) in corners], axis=-1)
-    needed, index = np.unique(codes, return_inverse=True)
-    index = index.reshape(codes.shape)
-    pairs = np.stack(
-        [
-            axes[0].values[needed // axes[1].size],
-            axes[1].values[needed % axes[1].size],
-        ],
-        axis=-1,
-    )
-    means = mean_halo_properties(
-        inputs, redshift, centres, models, turnovers=pairs, **options
-    )
-    # Linear interpolation in the density, as for the tables of a single turnover.
-    position = (delta.ravel() - deltas[0]) / (deltas[1] - deltas[0])
-    lower = np.clip(np.floor(position).astype(int), 0, n_delta - 2)
-    weight = np.clip(position - lower, 0.0, 1.0)
-    for key, values in means.items():
-        table = counts @ values
-        total = np.zeros(delta.size)
-        for c, ((_, w_acg), (_, w_mcg)) in enumerate(corners):
-            column = index[:, c]
-            corner_weight = w_acg * w_mcg
-            total += corner_weight * (
-                (1 - weight) * table[lower, column] + weight * table[lower + 1, column]
-            )
-        totals[key] = total.reshape(delta.shape)
+    n = inputs.simulation_options.HII_DIM
+    totals = {key: np.zeros((n, n, n)) for key in tables.keys}
+    for planes in _slabs(n):
+        for key, values in tables.slab(planes).items():
+            totals[key][planes] = values
     return totals
+
+
+def _slabs(n: int) -> list[slice]:
+    """Slabs of whole planes (first axis) of about ``_CELLS_PER_SLAB`` cells."""
+    planes = max(1, _CELLS_PER_SLAB // n**2)
+    return [slice(i, min(i + planes, n)) for i in range(0, n, planes)]
+
+
+class _CellTotals:
+    """The tables of :func:`unresolved_cell_totals`, evaluated a slab at a time.
+
+    The tables (CHMF counts times mean properties, on densities and turnover masses)
+    are computed once; :meth:`slab` interpolates them to the cells of a slab of
+    planes. Only the density, and with feedback the turnover masses, are kept for
+    the whole grid.
+    """
+
+    def __init__(
+        self,
+        initial_conditions: p21c.InitialConditions,
+        redshift: float,
+        models: Sequence[str],
+        inputs: p21c.InputParameters,
+        n_bins: int = 80,
+        n_delta: int = 400,
+        n_draws: int = 100_000,
+        seed: int | np.random.Generator | None = 0,
+        mass_range: tuple[float, float] | None = None,
+        stellar_fraction: str = "integrals",
+        previous_spin_temp: p21c.TsBox | None = None,
+        previous_ionize_box: p21c.IonizedBox | None = None,
+        n_turnovers: int = 16,
+    ):
+        _validate_models(inputs, models)
+        if mass_range is None:
+            m_min, m_max = unresolved_mass_range(inputs)
+        else:
+            _check_supported(inputs)
+            m_min, m_max = (float(m) for m in mass_range)
+            if not 0 < m_min < m_max:
+                raise ValueError(
+                    f"mass_range must be (m_min, m_max) with 0 < m_min < m_max, not "
+                    f"{mass_range}."
+                )
+        self.keys = ("halo_mass", "sfr", *models)
+        n = inputs.simulation_options.HII_DIM
+        self._density = initial_conditions.get("lowres_density")
+        self._growth = get_growth_factor(inputs=inputs, redshift=redshift)
+        self.empty = m_min >= m_max
+        if self.empty:
+            return
+
+        edges = np.linspace(np.log(m_min), np.log(m_max), n_bins + 1)
+        centres = np.exp(0.5 * (edges[1:] + edges[:-1]))
+        # The table range is widened slightly, as in add_integral_contribution.
+        # The extremes of the density times the (positive) growth factor are those
+        # of the linear densities of the cells.
+        low = float(np.min(self._density)) * self._growth
+        high = float(np.max(self._density)) * self._growth
+        self._deltas = np.linspace(low * 1.001, high * 1.001, n_delta)
+        counts = integrate_chmf_interval(
+            inputs=inputs,
+            redshift=redshift,
+            lnm_lower=edges[:-1],
+            lnm_upper=edges[1:],
+            cond_values=self._deltas,
+        )
+        options = {
+            "n_draws": n_draws,
+            "seed": seed,
+            "stellar_fraction": stellar_fraction,
+        }
+        self._tables = {"halo_mass": counts @ centres}
+        self._feedback = _has_turnover_feedback(inputs)
+        if not self._feedback:
+            means = mean_halo_properties(inputs, redshift, centres, models, **options)
+            self._tables.update({key: counts @ values for key, values in means.items()})
+            return
+
+        self._turnovers = cell_turnover_masses(
+            initial_conditions,
+            redshift,
+            inputs=inputs,
+            previous_spin_temp=previous_spin_temp,
+            previous_ionize_box=previous_ionize_box,
+        )
+        self._axes = [
+            _TurnoverAxis(float(values.min()), float(values.max()), n_turnovers)
+            for values in self._turnovers
+        ]
+        # The pairs of tabulated turnover masses around some cell; only those are
+        # computed.
+        size_mcg = self._axes[1].size
+        needed = np.unique(
+            np.concatenate([np.unique(self._codes(planes)) for planes in _slabs(n)])
+        )
+        self._column = np.full(self._axes[0].size * size_mcg, -1)
+        self._column[needed] = np.arange(len(needed))
+        pairs = np.stack(
+            [
+                self._axes[0].values[needed // size_mcg],
+                self._axes[1].values[needed % size_mcg],
+            ],
+            axis=-1,
+        )
+        means = mean_halo_properties(
+            inputs, redshift, centres, models, turnovers=pairs, **options
+        )
+        self._tables.update({key: counts @ values for key, values in means.items()})
+
+    def _corners(self, planes: slice) -> list:
+        """Index and weight of each pair of tabulated turnovers around the cells."""
+        return list(
+            itertools.product(
+                *(
+                    axis.corners(values[planes])
+                    for axis, values in zip(self._axes, self._turnovers, strict=True)
+                )
+            )
+        )
+
+    def _codes(self, planes: slice, corners: list | None = None) -> np.ndarray:
+        """Code of the turnover pair of each cell of a slab (cells x corners)."""
+        corners = self._corners(planes) if corners is None else corners
+        size_mcg = self._axes[1].size
+        return np.stack([ia * size_mcg + im for (ia, _), (im, _) in corners], axis=-1)
+
+    def slab(self, planes: slice) -> dict[str, np.ndarray]:
+        """Totals of each cell of a slab of planes, of shape ``(n_planes, n, n)``."""
+        delta = self._density[planes].astype(float)
+        delta *= self._growth
+        shape = delta.shape
+        if self.empty:
+            return {key: np.zeros(shape) for key in self.keys}
+        if not self._feedback:
+            return {
+                key: np.interp(delta, self._deltas, table)
+                for key, table in self._tables.items()
+            }
+
+        totals = {
+            "halo_mass": np.interp(delta, self._deltas, self._tables["halo_mass"])
+        }
+        corners = self._corners(planes)
+        columns = self._column[self._codes(planes, corners)]
+        # Linear interpolation in the density, as for the tables of a single turnover.
+        deltas = self._deltas
+        position = (delta.ravel() - deltas[0]) / (deltas[1] - deltas[0])
+        lower = np.clip(np.floor(position).astype(int), 0, len(deltas) - 2)
+        weight = np.clip(position - lower, 0.0, 1.0)
+        for key, table in self._tables.items():
+            if key == "halo_mass":
+                continue
+            total = np.zeros(delta.size)
+            for c, ((_, w_acg), (_, w_mcg)) in enumerate(corners):
+                column = columns[:, c]
+                corner_weight = w_acg * w_mcg
+                total += corner_weight * (
+                    (1 - weight) * table[lower, column]
+                    + weight * table[lower + 1, column]
+                )
+            totals[key] = total.reshape(shape)
+        return totals
 
 
 class _TurnoverAxis:
     """Values of one turnover mass at which the mean halo properties are tabulated.
 
     A turnover mass that is the same in every cell has a single value; otherwise
-    ``n`` values evenly spaced in its logarithm between its extremes.
+    ``n`` values evenly spaced in its logarithm between its extremes ``low`` and
+    ``high`` over the cells.
     """
 
-    def __init__(self, cell_values: np.ndarray, n: int):
-        cell_values = np.asarray(cell_values, dtype=float).ravel()
-        low, high = cell_values.min(), cell_values.max()
+    def __init__(self, low: float, high: float, n: int):
         if high <= low * (1 + 1e-6):
             self.values = np.array([high])
-            self._lower = np.zeros(cell_values.size, dtype=int)
-            self._weight = np.zeros(cell_values.size)
+            self._log_values = None
         else:
-            log_values = np.linspace(np.log10(low), np.log10(high), n)
-            self.values = 10**log_values
-            position = (np.log10(cell_values) - log_values[0]) / (
-                log_values[1] - log_values[0]
-            )
-            self._lower = np.clip(np.floor(position).astype(int), 0, n - 2)
-            self._weight = np.clip(position - self._lower, 0.0, 1.0)
+            self._log_values = np.linspace(np.log10(low), np.log10(high), n)
+            self.values = 10**self._log_values
 
     @property
     def size(self) -> int:
         """Number of tabulated values."""
         return len(self.values)
 
-    def corners(self) -> list[tuple[np.ndarray, np.ndarray]]:
+    def corners(self, cell_values: np.ndarray) -> list[tuple[np.ndarray, np.ndarray]]:
         """Index and interpolation weight of each neighbouring value, for each cell."""
-        if self.size == 1:
-            return [(self._lower, np.ones_like(self._weight))]
-        return [(self._lower, 1 - self._weight), (self._lower + 1, self._weight)]
+        cell_values = np.asarray(cell_values, dtype=float).ravel()
+        if self._log_values is None:
+            lower = np.zeros(cell_values.size, dtype=int)
+            return [(lower, np.ones(cell_values.size))]
+        log_values = self._log_values
+        position = (np.log10(cell_values) - log_values[0]) / (
+            log_values[1] - log_values[0]
+        )
+        lower = np.clip(np.floor(position).astype(int), 0, self.size - 2)
+        weight = np.clip(position - lower, 0.0, 1.0)
+        return [(lower, 1 - weight), (lower + 1, weight)]
 
 
 def lagrangian_to_eulerian(
     initial_conditions: p21c.InitialConditions,
     redshift: float,
     inputs: p21c.InputParameters | None = None,
+    planes: slice | None = None,
 ) -> np.ndarray:
     """Eulerian positions of the centres of the Lagrangian low-resolution cells.
 
@@ -806,11 +947,13 @@ def lagrangian_to_eulerian(
         Redshift of the positions.
     inputs : py21cmfast.InputParameters, optional
         Input parameters of the run; if None, those of ``initial_conditions``.
+    planes : slice, optional
+        Planes (along the first axis) of the cells to move; all cells if None.
 
     Returns
     -------
     np.ndarray
-        Positions of shape ``(HII_DIM**3, 3)``, in units of the low-resolution cell
+        Positions of shape ``(n_cells, 3)``, in units of the low-resolution cell
         size, in the C order of the low-resolution grid.
     """
     inputs = initial_conditions.inputs if inputs is None else inputs
@@ -818,15 +961,18 @@ def lagrangian_to_eulerian(
     growth = get_growth_factor(inputs=inputs, redshift=redshift)
     growth_init = get_growth_factor(inputs=inputs, redshift=so.INITIAL_REDSHIFT)
     n = so.HII_DIM
+    planes = slice(0, n) if planes is None else planes
+    first, stop, _ = planes.indices(n)
     factor = (growth - growth_init) / so.BOX_LEN * n
     factor_2lpt = -(3.0 / 7.0) * (growth**2 - growth_init**2) / so.BOX_LEN * n
 
-    cells = np.indices((n, n, n), dtype=float)
-    positions = np.empty((n**3, 3))
+    cells = np.indices((stop - first, n, n), dtype=float)
+    cells[0] += first
+    positions = np.empty((cells[0].size, 3))
     for axis, name in enumerate("xyz"):
-        pos = cells[axis] + initial_conditions.get(f"lowres_v{name}") * factor
+        pos = cells[axis] + initial_conditions.get(f"lowres_v{name}")[planes] * factor
         if inputs.matter_options.PERTURB_ALGORITHM == "2LPT":
-            pos -= initial_conditions.get(f"lowres_v{name}_2LPT") * factor_2lpt
+            pos -= initial_conditions.get(f"lowres_v{name}_2LPT")[planes] * factor_2lpt
         positions[:, axis] = pos.ravel()
     return positions
 
@@ -837,6 +983,7 @@ def grid_unresolved_halos(
     models: Sequence[str],
     inputs: p21c.InputParameters | None = None,
     seed: int | np.random.Generator | None = 0,
+    keys: Sequence[str] | None = None,
     **kwargs,
 ) -> dict[str, np.ndarray]:
     """Grid the halos below the sampler mass as 21cmFAST does for EmissivityFields.
@@ -845,7 +992,9 @@ def grid_unresolved_halos(
     to the Eulerian positions of :func:`lagrangian_to_eulerian` and assigned to the
     low-resolution grid with cloud-in-cell interpolation, so that the ``"sfr"`` grid
     equals what 21cmFAST adds to ``EmissivityFields.sfrd_acg`` (times the cell
-    volume).
+    volume). This is done a slab of planes of Lagrangian cells at a time, so that,
+    besides the returned grids, only the density and, with feedback, the turnover
+    masses of the cells are kept for the whole grid.
 
     Parameters
     ----------
@@ -860,6 +1009,9 @@ def grid_unresolved_halos(
     seed : int or np.random.Generator, optional
         Seed or generator for :func:`mean_halo_properties`; the default, a fixed
         seed, makes the result deterministic.
+    keys : sequence of str, optional
+        The grids to return, among ``"halo_mass"``, ``"sfr"`` and ``models``; all of
+        them if None.
     **kwargs
         Passed to :func:`unresolved_cell_totals`; for runs with minihalos or
         reionization feedback, these include the ``previous_spin_temp`` and
@@ -875,8 +1027,9 @@ def grid_unresolved_halos(
     Raises
     ------
     ValueError
-        If a model is unknown, or needs metallicities and the run was done without
-        ``USE_TS_FLUCT`` and ``USE_METALLICITY``.
+        If a model is unknown, needs metallicities and the run was done without
+        ``USE_TS_FLUCT`` and ``USE_METALLICITY``, or if a key is not one of the
+        grids.
     NotImplementedError
         If the run uses options that are not supported (see the module notes).
     """
@@ -884,16 +1037,27 @@ def grid_unresolved_halos(
     from .cii_lightcone import _cic_grid
 
     inputs = initial_conditions.inputs if inputs is None else inputs
-    totals = unresolved_cell_totals(
-        initial_conditions, redshift, models, inputs=inputs, seed=seed, **kwargs
+    available = ("halo_mass", "sfr", *models)
+    keys = available if keys is None else tuple(keys)
+    unknown = [key for key in keys if key not in available]
+    if unknown:
+        raise ValueError(f"Unknown grids {unknown}; the grids are {list(available)}.")
+    tables = _CellTotals(
+        initial_conditions, redshift, models, inputs, seed=seed, **kwargs
     )
     n = inputs.simulation_options.HII_DIM
-    positions = lagrangian_to_eulerian(initial_conditions, redshift, inputs=inputs)
     cosmo = inputs.cosmo_params.cosmo
-    grids = {}
-    for key, per_cell in totals.items():
-        weights = per_cell.ravel()
-        if key in models:
-            weights = cii_flux(weights * un.Lsun, redshift, cosmo).value
-        grids[key] = _cic_grid(positions, weights, n)
+    grids = {key: np.zeros((n, n, n)) for key in keys}
+    if tables.empty:
+        return grids
+    for planes in _slabs(n):
+        totals = tables.slab(planes)
+        positions = lagrangian_to_eulerian(
+            initial_conditions, redshift, inputs=inputs, planes=planes
+        )
+        for key in keys:
+            weights = totals[key].ravel()
+            if key in models:
+                weights = cii_flux(weights * un.Lsun, redshift, cosmo).value
+            _cic_grid(positions, weights, n, out=grids[key])
     return grids

@@ -944,3 +944,65 @@ def test_gen_coeval_include_unresolved_with_feedback(feedback_run, monkeypatch):
         rtol=1e-10,
         atol=1e-10 * unresolved.max(),
     )
+
+
+# The grids are computed a slab of planes at a time, the turnover masses a chunk of
+# cells at a time, and the cloud-in-cell a chunk of points at a time, so that no
+# array of the size of the grid is made besides the output and, with feedback, the
+# turnover masses. The result must not depend on the slab or chunk sizes.
+
+
+def test_cic_grid_in_chunks_and_into_out(monkeypatch):
+    rng = np.random.default_rng(3)
+    positions = rng.uniform(-2, 9, size=(1000, 3))
+    weights = rng.random(1000)
+    whole = cii_lightcone._cic_grid(positions, weights, 7)
+    monkeypatch.setattr(cii_lightcone, "_CIC_CHUNK", 37)
+    out = np.ones((7, 7, 7))
+    chunked = cii_lightcone._cic_grid(positions, weights, 7, out=out)
+
+    assert chunked is out
+    np.testing.assert_allclose(chunked - 1, whole, rtol=1e-12, atol=1e-14)
+    np.testing.assert_allclose(whole.sum(), weights.sum(), rtol=1e-12)
+    with pytest.raises(ValueError, match="C-contiguous float64"):
+        cii_lightcone._cic_grid(positions, weights, 7, out=np.zeros((7, 7, 7), "f4"))
+
+
+@pytest.mark.parametrize("run_name", ["subsampler_run", "feedback_run"])
+def test_slabs_and_chunks_give_the_same_grids(request, monkeypatch, run_name: str):
+    run = request.getfixturevalue(run_name)
+    kwargs = {
+        "models": ["deLooze14"],
+        "inputs": run.inputs,
+        "n_draws": 2_000,
+        "previous_spin_temp": run.previous_spin_temp,
+        "previous_ionize_box": run.previous_ionize_box,
+    }
+    whole = grid_unresolved_halos(run.initial_conditions, REDSHIFT, **kwargs)
+    totals = unresolved_cell_totals(run.initial_conditions, REDSHIFT, **kwargs)
+    n = run.inputs.simulation_options.HII_DIM
+    # One plane per slab, a few cells per call and a few points per cloud-in-cell.
+    monkeypatch.setattr(cii_unresolved, "_CELLS_PER_SLAB", n**2)
+    monkeypatch.setattr(cii_unresolved, "_CELLS_PER_CALL", 37)
+    monkeypatch.setattr(cii_lightcone, "_CIC_CHUNK", 53)
+    slabs = grid_unresolved_halos(run.initial_conditions, REDSHIFT, **kwargs)
+    slab_totals = unresolved_cell_totals(run.initial_conditions, REDSHIFT, **kwargs)
+
+    for key in whole:
+        np.testing.assert_allclose(
+            slabs[key], whole[key], rtol=1e-12, atol=1e-12 * whole[key].max()
+        )
+        np.testing.assert_array_equal(slab_totals[key], totals[key])
+
+
+def test_grid_unresolved_halos_returns_the_requested_grids(subsampler_run):
+    ic, inputs = subsampler_run.initial_conditions, subsampler_run.inputs
+    options = {"models": ["deLooze14"], "inputs": inputs, "n_draws": 2_000}
+    every = grid_unresolved_halos(ic, REDSHIFT, **options)
+    some = grid_unresolved_halos(ic, REDSHIFT, keys=["deLooze14"], **options)
+
+    assert set(every) == {"halo_mass", "sfr", "deLooze14"}
+    assert set(some) == {"deLooze14"}
+    np.testing.assert_array_equal(some["deLooze14"], every["deLooze14"])
+    with pytest.raises(ValueError, match="Unknown grids"):
+        grid_unresolved_halos(ic, REDSHIFT, keys=["Lagache18"], **options)
