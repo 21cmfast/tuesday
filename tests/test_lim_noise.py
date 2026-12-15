@@ -202,16 +202,56 @@ def test_observe_seed_reproducible():
     assert not np.allclose(noise1, noise4)
 
 
+def rms_per_cell(redshifts: np.ndarray, i: int, name: str = "ccatp") -> float:
+    """Rms per beam and channel of slice ``i``, converted to per (1 Mpc) cell."""
+    nu = NU_CII_REST / (1 + redshifts[i])
+    info = calculate_noise(nu, name)
+    d_a = Planck18.angular_diameter_distance(redshifts[i])
+    cell_angle = (1.0 * un.Mpc / (1 + redshifts[i]) / d_a).to_value("") * un.rad
+    area_factor = np.sqrt((info["beam_area"] / cell_angle**2).to_value(""))
+    return info["RMS_sigma"].to_value(BRIGHTNESS_UNIT) * area_factor
+
+
 def test_observe_rms_matches_noise_model():
+    # Thick slices: each channel holds only 2-3 slices. The noise of slice i is the
+    # mean over its channel of white noise with rms_cell * sqrt(dnu_channel / dnu_j)
+    # in slice j.
     redshifts = np.linspace(6.0, 7.0, 40)
     _, noise = observe(n_cells=128, redshifts=redshifts, seed=3)
-    nu = NU_CII_REST / (1 + redshifts[0])
-    rms = calculate_noise(nu, "ccatp")["RMS_sigma"].to_value(BRIGHTNESS_UNIT)
+    nu_lc = (NU_CII_REST / (1 + redshifts)).to_value(un.GHz)
+    dnu_slice = np.abs(np.gradient(nu_lc))
 
-    noise = noise[..., 0].to_value(BRIGHTNESS_UNIT)
+    i = 20
+    bw = calculate_noise(nu_lc[i] * un.GHz, "ccatp")["bw_sens"].to_value(un.GHz)
+    in_channel = np.flatnonzero(np.abs(nu_lc - nu_lc[i]) < bw / 2)
+    assert in_channel.size > 1
+    var_white = [
+        rms_per_cell(redshifts, j) ** 2
+        * calculate_noise(nu_lc[j] * un.GHz, "ccatp")["bw_sens"].to_value(un.GHz)
+        / dnu_slice[j]
+        for j in in_channel
+    ]
+    expected = np.sqrt(np.sum(var_white)) / in_channel.size
+
+    noise = noise[..., i].to_value(BRIGHTNESS_UNIT)
     # 128^2 samples: the standard deviation is known to better than 1 per cent.
-    np.testing.assert_allclose(noise.std(), rms, rtol=0.03)
-    np.testing.assert_allclose(noise.mean(), 0.0, atol=0.03 * rms)
+    np.testing.assert_allclose(noise.std(), expected, rtol=0.03)
+    np.testing.assert_allclose(noise.mean(), 0.0, atol=0.03 * expected)
+
+
+def test_observe_thin_slices_keep_rms_per_cell():
+    # Slices much thinner than a channel (~130 slices per channel): the channel
+    # average brings the white noise back to the rms per beam converted to per
+    # cell, and neighbouring slices share most of their noise.
+    redshifts = np.linspace(6.0, 6.1, 200)
+    _, noise = observe(n_cells=64, redshifts=redshifts, seed=5)
+    noise = noise.to_value(BRIGHTNESS_UNIT)
+
+    i = 100
+    expected = rms_per_cell(redshifts, i)
+    np.testing.assert_allclose(noise[..., i].std(), expected, rtol=0.03)
+    corr = np.corrcoef(noise[..., i].ravel(), noise[..., i + 1].ravel())[0, 1]
+    assert corr > 0.95
 
 
 @pytest.mark.parametrize("name", ["ccatp", "time"])

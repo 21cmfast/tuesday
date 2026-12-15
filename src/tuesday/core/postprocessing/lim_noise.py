@@ -202,9 +202,23 @@ def observe_lim_lightcone(
 
     For each lightcone slice at observed frequency ``nu``, the surface brightness is
     averaged over the slices within one spectral channel (``nu +/- nu / (2 R)``) and
-    smoothed with the Gaussian beam of the instrument, and Gaussian white noise with
-    the rms from :func:`calculate_noise` is drawn. Slices outside the frequency range
-    of the instrument are set to NaN.
+    smoothed with the Gaussian beam of the instrument. Slices outside the frequency
+    range of the instrument are set to NaN.
+
+    The noise goes through the same channel average as the signal, but not through
+    the beam. :func:`calculate_noise` gives the rms per beam and per spectral
+    channel. White Gaussian noise is first drawn independently in every cell, with
+    that rms converted to per cell (one cell across and one slice deep),
+
+    ``rms_cell = rms * sqrt(beam_area / cell_area) * sqrt(dnu_channel / dnu_slice)``,
+
+    where ``cell_area`` is the solid angle of a cell, ``dnu_channel`` the channel
+    width and ``dnu_slice`` the frequency width of the slice. Its power spectrum is
+    then ``rms_cell**2`` times the cell volume. This white noise is averaged over
+    the slices of each channel, like the signal, so that a slice whose channel is
+    many slices deep keeps a noise rms per cell close to
+    ``rms * sqrt(beam_area / cell_area)``. Near the band edges, the channel
+    average of the noise uses only the slices inside the band.
 
     Parameters
     ----------
@@ -230,7 +244,7 @@ def observe_lim_lightcone(
     signal : un.Quantity[un.Jy / un.sr]
         The channel-averaged, beam-smoothed signal.
     noise : un.Quantity[un.Jy / un.sr]
-        The noise realisation.
+        The channel-averaged noise realisation.
 
     Raises
     ------
@@ -269,6 +283,11 @@ def observe_lim_lightcone(
 
     logger.info("Adding %s noise (seed=%s)", instrument.name, seed)
 
+    # Frequency width of each slice, for the rms per slice of the white noise.
+    dnu_slice = np.abs(np.gradient(nu_lc.to_value(un.GHz))) * un.GHz
+    white = np.full(b_line.shape, np.nan)
+    channels = {}
+
     for i in np.flatnonzero(in_band):
         nu_obs = nu_lc[i]
         noise_info = calculate_noise(nu_obs, instrument, rest_frequency)
@@ -287,8 +306,17 @@ def observe_lim_lightcone(
         half_bw = noise_info["bw_sens"] / 2
         in_channel = (nu_lc > nu_obs - half_bw) & (nu_lc < nu_obs + half_bw)
         b_channel = b_line[..., in_channel].mean(axis=-1)
-
-        noise[..., i] = rng.normal(loc=0.0, scale=1.0, size=b_channel.shape) * rms
         signal[..., i] = gaussian_filter(b_channel, sigma=beam_sigma_cells)
+        channels[i] = in_channel & in_band
+
+        # Per beam -> per cell, and per channel -> per slice.
+        area_factor = np.sqrt((noise_info["beam_area"] / cell_angle**2).to_value(""))
+        channel_factor = np.sqrt((noise_info["bw_sens"] / dnu_slice[i]).to_value(""))
+        rms_cell = rms * area_factor * channel_factor
+        white[..., i] = rng.normal(loc=0.0, scale=1.0, size=b_channel.shape) * rms_cell
+
+    # The same channel average as the signal.
+    for i, in_channel in channels.items():
+        noise[..., i] = white[..., in_channel].mean(axis=-1)
 
     return signal * un.Jy / un.sr, noise * un.Jy / un.sr
