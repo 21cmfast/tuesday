@@ -2,15 +2,17 @@
 
 The [CII] 158 micron luminosity of each halo is computed from its star formation rate
 (and, for some models, its metallicity or mass) with one of the empirical or
-simulation-based relations in :data:`CII_MODELS`. The luminosity is converted to a
-velocity-integrated flux density with :func:`cii_flux`, and a gridded flux density is
-converted to a surface brightness with :func:`cii_surface_brightness`.
+simulation-based relations in :data:`CII_MODELS`. The metallicity can be obtained from
+the star formation rate and stellar mass with :func:`halo_metallicity`. The luminosity
+is converted to a velocity-integrated flux density with :func:`cii_flux`, and a gridded
+flux density is converted to a surface brightness with :func:`cii_surface_brightness`.
 
 These functions work on plain arrays and do not depend on any simulation code; see
 :mod:`tuesday.simulators.py21cmfast.postprocessing` for wrappers that read 21cmFAST
 outputs.
 """
 
+import warnings
 from collections.abc import Callable
 
 import numpy as np
@@ -136,6 +138,20 @@ CII_MODELS = tuple(_LOG_LCII)
 #: Models that depend on the halo metallicity.
 METALLICITY_MODELS = ("Vallini15", "Horlaville24")
 
+#: Redshift range ``(z_min, z_max)`` over which each model was calibrated; outside it,
+#: :func:`cii_luminosity` emits a :class:`CIIModelRangeWarning`. Vallini15 (fitted at
+#: z = 6.6) and deLooze14 (local galaxies) were calibrated at a single redshift and
+#: have no redshift dependence, so they are not checked.
+CII_MODEL_REDSHIFTS: dict[str, tuple[float, float]] = {
+    "Horlaville24": (0.0, 8.0),
+    "Lagache18": (4.0, 8.0),
+    "Casavecchia24": (6.0, 12.0),
+}
+
+
+class CIIModelRangeWarning(UserWarning):
+    """Warning that a [CII] model is used outside its calibrated redshift range."""
+
 
 def validate_cii_model(model: str) -> None:
     """Check that ``model`` is one of :data:`CII_MODELS`.
@@ -154,6 +170,85 @@ def validate_cii_model(model: str) -> None:
         raise ValueError(
             f"Unknown [CII] model '{model}'. Available models are {list(CII_MODELS)}."
         )
+
+
+def check_cii_model_redshift(model: str, redshift: float) -> None:
+    """Warn if a [CII] model is used outside the redshift range of its calibration.
+
+    The ranges are those of :data:`CII_MODEL_REDSHIFTS`. Lagache18 is singled out
+    above z = 20, where the slope ``1.4 - 0.07 z`` of its [CII]-SFR relation is
+    negative, so that halos with a lower SFR are brighter in [CII].
+
+    Parameters
+    ----------
+    model : str
+        Name of a [CII] luminosity model.
+    redshift : float
+        Redshift at which the model is used.
+
+    Warns
+    -----
+    CIIModelRangeWarning
+        If ``redshift`` is outside the calibrated range of ``model``.
+
+    Raises
+    ------
+    ValueError
+        If ``model`` is not one of :data:`CII_MODELS`.
+    """
+    validate_cii_model(model)
+    if model not in CII_MODEL_REDSHIFTS:
+        return
+    z_min, z_max = CII_MODEL_REDSHIFTS[model]
+    if z_min <= redshift <= z_max:
+        return
+    message = (
+        f"The [CII] model '{model}' was calibrated at z = {z_min:g}-{z_max:g}; it is "
+        f"extrapolated to z = {redshift:.2f}."
+    )
+    if model == "Lagache18" and 1.4 - 0.07 * redshift <= 0:
+        message += (
+            " Above z = 20 the slope 1.4 - 0.07 z of its [CII]-SFR relation is "
+            "negative: halos with a lower SFR are brighter in [CII]."
+        )
+    warnings.warn(message, CIIModelRangeWarning, stacklevel=3)
+
+
+def halo_metallicity(
+    sfr: un.Quantity[un.Msun / un.yr],
+    stellar_mass: un.Quantity[un.Msun],
+    redshift: float,
+) -> np.ndarray:
+    """Calculate the gas metallicity of each halo from its SFR and stellar mass.
+
+    Uses the relation of Eqs. 14 and 15 of Davies, Mesinger & Murray (2025),
+    arXiv:2504.17254, which is also the halo metallicity of 21cmFAST:
+    ``Z = 1.23 (1 + (M* / M0)^-2.1)^-0.148 10^(-0.056 z + 0.064)``, with
+    ``M0 = 1.28825e10 Msun (SFR / [Msun/yr])^0.56``. Halos without stars or star
+    formation get the stellar-mass factor 1, as in 21cmFAST.
+
+    Parameters
+    ----------
+    sfr : un.Quantity[un.Msun / un.yr]
+        Star formation rate of each halo.
+    stellar_mass : un.Quantity[un.Msun]
+        Stellar mass of each halo.
+    redshift : float
+        Redshift of the halos.
+
+    Returns
+    -------
+    np.ndarray
+        Gas metallicity of each halo, in units of the solar metallicity.
+    """
+    sfr = np.asarray(sfr.to_value(un.Msun / un.yr), dtype=np.float64)
+    stellar_mass = np.asarray(stellar_mass.to_value(un.Msun), dtype=np.float64)
+    stellar_term = np.ones(np.broadcast(sfr, stellar_mass).shape)
+    sfr, stellar_mass = np.broadcast_arrays(sfr, stellar_mass)
+    forming = (stellar_mass > 0) & (sfr > 0)
+    m0 = 1.28825e10 * sfr[forming] ** 0.56
+    stellar_term[forming] = (1 + (stellar_mass[forming] / m0) ** -2.1) ** -0.148
+    return 1.23 * stellar_term * 10 ** (-0.056 * redshift + 0.064)
 
 
 def cii_luminosity(
@@ -194,12 +289,18 @@ def cii_luminosity(
     un.Quantity[un.Lsun]
         [CII] luminosity of each halo.
 
+    Warns
+    -----
+    CIIModelRangeWarning
+        If ``redshift`` is outside the redshift range over which ``model`` was
+        calibrated (:data:`CII_MODEL_REDSHIFTS`).
+
     Raises
     ------
     ValueError
         If ``model`` is not one of :data:`CII_MODELS`.
     """
-    validate_cii_model(model)
+    check_cii_model_redshift(model, redshift)
     rng = np.random.default_rng(seed)
     log_lum = _LOG_LCII[model](
         sfr.to_value(un.Msun / un.yr),

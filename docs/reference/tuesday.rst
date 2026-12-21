@@ -21,6 +21,14 @@ Plotting
 
     tuesday.core.plotting
 
+Catalogues
+----------
+.. autosummary::
+    :toctree: _autosummary
+    :template: module.rst
+
+    tuesday.core.catalogs
+
 Summary statistics
 ------------------
 .. autosummary::
@@ -36,6 +44,14 @@ Instrument noise simulation
     :template: module.rst
 
     tuesday.core.instrument_models
+
+Lightcones
+----------
+.. autosummary::
+    :toctree: _autosummary
+    :template: module.rst
+
+    tuesday.core.lightcones
 
 Post-processing
 ---------------
